@@ -94,6 +94,19 @@ final class WindowRecoveryTests: XCTestCase {
         XCTAssertEqual(workspace.tree.collectWindows().map(\.id), [window.id])
     }
 
+    func testFirstWindowOnEmptyWorkspaceWithRootFocusIsAttached() {
+        let manager = WindowManager()
+        defer { stopObserving(manager) }
+        let workspace = manager.ledger.ensure(name: "8")
+        manager.ledger.setCurrent(workspace)
+        manager.focused = workspace.tree
+        let element = AXUIElementCreateApplication(getpid())
+
+        let window = manager.adopt(element: element, pid: getpid(), id: 900004)!
+
+        XCTAssertEqual(workspace.tree.collectWindows().map(\.id), [window.id])
+    }
+
     func testSlowDiscoveryDoesNotBlockMainQueueAndConcurrentScansAreCoalesced() {
         let manager = WindowManager()
         manager.ledger.setCurrent(manager.ledger.ensure(name: "1"))
