@@ -278,7 +278,7 @@ final class WindowManager {
     }
 
     func attach(_ leaf: Container, into workspace: Container) {
-        if let f = focused, isInWorkspace(f, ws: workspace) {
+        if let f = focused, f !== workspace, isInWorkspace(f, ws: workspace) {
             insertNearFocus(leaf, near: f)
         } else if let last = workspace.children.last {
             if pendingSplit != .none {
