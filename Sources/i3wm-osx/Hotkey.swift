@@ -129,6 +129,13 @@ final class HotkeyManager {
             }
             bindings[mode.name] = map
         }
+        if bindings[currentMode] == nil { currentMode = "default" }
+    }
+
+    func ensureTapEnabled() {
+        guard let tap, !CGEvent.tapIsEnabled(tap: tap) else { return }
+        CGEvent.tapEnable(tap: tap, enable: true)
+        Logger.warn("hotkey tap was disabled; re-enabled")
     }
 
     func setMode(_ mode: String) { currentMode = mode }

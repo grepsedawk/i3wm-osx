@@ -128,6 +128,7 @@ final class I3App {
             guard let self else { return }
             self.manager.pruneTerminatedApplications()
             self.bar.updateVisibility()
+            self.hotkeys.ensureTapEnabled()
             let now = AXIsProcessTrusted()
             if now && !self.lastTrust {
                 Logger.info("Accessibility trust GAINED — re-bootstrapping window manager")
