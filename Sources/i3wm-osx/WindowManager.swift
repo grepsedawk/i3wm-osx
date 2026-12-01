@@ -33,6 +33,8 @@ final class WindowManager {
     /// that sibling lives on another workspace, focus-follow chases it,
     /// teleporting the user away from the window they just selected.
     private var intentFocusID: CGWindowID?
+    private var adoptionCountByPID: [pid_t: Int] = [:]
+    private static let newWindowGracePeriod: TimeInterval = 0.3
     private var intentFocusAt: TimeInterval = 0
     private static let intentFocusGracePeriod: TimeInterval = 0.4
 
@@ -181,6 +183,7 @@ final class WindowManager {
         let mw = ManagedWindow(element: element, pid: pid, id: id, appName: appName, title: title, bundleID: bundleID)
         if let frame = entry.frame { mw.lastKnownFrame = frame }
         windowsByID[id] = mw
+        adoptionCountByPID[pid, default: 0] += 1
         if shouldFloat(window: mw, subrole: entry.subrole) {
             mw.isFloating = true
             mw.savedFloatingFrame = mw.lastKnownFrame
@@ -485,7 +488,8 @@ final class WindowManager {
     /// so focusing it must not replace either display's active workspace.
     func handleExternalFocus(
         windowID id: CGWindowID,
-        source: ExternalFocusSource = .focusedWindowNotification
+        source: ExternalFocusSource = .focusedWindowNotification,
+        deferred: Bool = false
     ) {
         guard let win = windowsByID[id], let c = containerByWindowID[id] else { return }
         guard let target = workspaceContaining(c), let targetOutput = target.output else { return }
@@ -526,6 +530,18 @@ final class WindowManager {
             if win.hiddenByUs {
                 CGS.setAlpha(win.id, 1)
                 win.hiddenByUs = false
+            }
+            // Opening a new window of an app that already has windows elsewhere
+            // first focuses its old window. Wait briefly for the new window so
+            // it opens here instead of dragging us to the old one's workspace.
+            if !deferred {
+                let pid = win.pid
+                let count = adoptionCountByPID[pid, default: 0]
+                DispatchQueue.main.asyncAfter(deadline: .now() + Self.newWindowGracePeriod) { [weak self] in
+                    guard let self, self.adoptionCountByPID[pid, default: 0] == count else { return }
+                    self.handleExternalFocus(windowID: id, source: source, deferred: true)
+                }
+                return
             }
             Logger.info("focus-follow: \(describe(c)) is on ws \(target.name) — switching")
             switchWorkspace(name: target.name)
