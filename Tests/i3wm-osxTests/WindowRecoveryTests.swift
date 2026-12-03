@@ -189,6 +189,38 @@ final class WindowRecoveryTests: XCTestCase {
         XCTAssertFalse(try XCTUnwrap(manager.windowsByID[visibleEntry.id]).hiddenByUs)
     }
 
+    func testSyncAdoptionLaysOutWindowEvenWhenDirectionalFocusHasNoNeighbor() throws {
+        guard let screen = NSScreen.screens.first else { throw XCTSkip("Requires a display") }
+        let manager = WindowManager()
+        defer { stopObserving(manager) }
+        let scheduler = TestScheduler()
+        manager.scheduleAfter = scheduler.schedule
+        manager.geometryNow = { scheduler.now }
+        manager.bundleIDForPID = { _ in "app.zen-browser.zen" }
+        let workspace = manager.ledger.ensure(name: "1")
+        let output = Output(screen: screen, id: 1)
+        workspace.output = output
+        output.activeWorkspace = workspace
+        manager.outputs = [output]
+        manager.ledger.setCurrent(workspace)
+        let entry = DiscoveredWindow(pid: getpid(), element: AXUIElementCreateApplication(getpid()), id: 990004,
+                                     title: "", subrole: kAXStandardWindowSubrole,
+                                     frame: CGRect(x: 30, y: 40, width: 100, height: 100))
+        manager.systemFocusProvider = { SystemFocusSnapshot(pid: entry.pid, windowID: entry.id) }
+        manager.focusedWindowForAdoption = { _ in entry }
+        manager.directionalFocus(.left)
+        let window = try XCTUnwrap(manager.windowsByID[entry.id])
+        let container = try XCTUnwrap(manager.containerByWindowID[entry.id])
+        XCTAssertNil(manager.neighbor(of: container, direction: .left))
+        XCTAssertEqual(window.lastKnownFrame, container.rect)
+        XCTAssertGreaterThan(container.rect.width, 100)
+        var actual = entry.frame!
+        window.writeFrame = { _, frame in actual = frame; return true }
+        manager.readWindowFrame = { _ in actual }
+        scheduler.advance(to: 0.51)
+        XCTAssertEqual(actual, container.rect)
+    }
+
     private func windowInfo(id: UInt32, pid: pid_t, layer: Int = 0, size: CGSize = CGSize(width: 800, height: 600)) -> [String: Any] {
         [kCGWindowNumber as String: id, kCGWindowOwnerPID as String: pid,
          kCGWindowLayer as String: layer,

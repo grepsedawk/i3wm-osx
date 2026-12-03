@@ -237,12 +237,8 @@ enum CommandExecutor {
         case .layout(let s): mgr.setLayout(s); return true
         case .fullscreenToggle: mgr.toggleFullscreen(); return true
         case .floatingToggle: mgr.toggleFloating(); return true
-        case .floatingEnable:
-            if let mw = mgr.focused?.window, !mw.isFloating { mgr.toggleFloating() }
-            return true
-        case .floatingDisable:
-            if let mw = mgr.focused?.window, mw.isFloating { mgr.toggleFloating() }
-            return true
+        case .floatingEnable: mgr.setFloating(true); return true
+        case .floatingDisable: mgr.setFloating(false); return true
         case .workspace(let name):
             if name == "back_and_forth" {
                 if let prev = mgr.ledger.previous { mgr.switchWorkspace(name: prev.name) }

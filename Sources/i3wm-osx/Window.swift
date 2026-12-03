@@ -3,9 +3,6 @@ import ApplicationServices
 import Foundation
 
 final class ManagedWindow {
-    // Gecko (Firefox/Zen) re-asserts its own remembered window geometry once,
-    // shortly after a window opens — so a one-shot re-tile is scheduled for
-    // these. Keyed by bundle id since localized app names vary.
     static let geometryQuirkBundleIDs: Set<String> = [
         "org.mozilla.firefox",
         "org.mozilla.firefoxdeveloperedition",
@@ -22,15 +19,12 @@ final class ManagedWindow {
     var title: String
     var lastKnownFrame: CGRect = .zero
     var isFloating: Bool = false
+    var automaticallyFloatedDialog: Bool = false
     var savedFloatingFrame: CGRect?
     var fullscreen: Bool = false
     var hiddenByUs: Bool = false
 
-    // Stamped whenever the WM itself moves the window. Mouse-driven snap-back
-    // ignores AX moved/resized events inside this window so our own apply() —
-    // and an app's immediate min-size bounce-back to it — don't feed back.
-    var suppressSnapBackUntil: TimeInterval = 0
-    static let snapBackSuppression: TimeInterval = 0.4
+    var writeFrame: (AXUIElement, CGRect) -> Bool = AX.setFrame
 
     var hasGeometryQuirk: Bool {
         guard let bundleID else { return false }
@@ -53,8 +47,7 @@ final class ManagedWindow {
     @discardableResult
     func apply(frame: CGRect) -> Bool {
         lastKnownFrame = frame
-        suppressSnapBackUntil = Date().timeIntervalSince1970 + Self.snapBackSuppression
-        return AX.setFrame(element, frame)
+        return writeFrame(element, frame)
     }
 
     func focus() {

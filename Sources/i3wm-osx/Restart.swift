@@ -44,6 +44,7 @@ struct SavedWindowState: Codable {
     var isFloating: Bool
     var savedFloatingFrame: SavedRect?
     var fullscreen: Bool
+    var automaticallyFloatedDialog: Bool? = nil
 }
 
 struct RestartSnapshot: Codable {
@@ -101,7 +102,8 @@ enum RestartState {
                 id: UInt32(id),
                 isFloating: mw.isFloating,
                 savedFloatingFrame: mw.savedFloatingFrame.map(SavedRect.init),
-                fullscreen: mw.fullscreen
+                fullscreen: mw.fullscreen,
+                automaticallyFloatedDialog: mw.automaticallyFloatedDialog
             ))
         }
         return snap
@@ -254,6 +256,7 @@ extension WindowManager {
             let id = CGWindowID(state.id)
             guard let mw = windowsByID[id] else { continue }
             mw.isFloating = state.isFloating
+            mw.automaticallyFloatedDialog = state.automaticallyFloatedDialog ?? false
             mw.savedFloatingFrame = state.savedFloatingFrame?.cgRect
             mw.fullscreen = state.fullscreen
             if state.isFloating {
@@ -261,6 +264,7 @@ extension WindowManager {
             } else {
                 floatingWindows.remove(id)
             }
+            if mw.automaticallyFloatedDialog && mw.isFloating { scheduleAutomaticFloatingChecks(mw) }
         }
         if let fsID = snap.fullscreenWindow, windowsByID[CGWindowID(fsID)] != nil {
             fullscreenWindow = CGWindowID(fsID)
