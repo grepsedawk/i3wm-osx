@@ -38,10 +38,26 @@ final class WindowManager {
     private var intentFocusAt: TimeInterval = 0
     private static let intentFocusGracePeriod: TimeInterval = 0.4
 
-    /// Per-window debounce for mouse-driven snap-back. A drag emits a stream of
-    /// moved/resized events; we re-tile once, after it quiesces.
-    private var snapBackWork: [CGWindowID: DispatchWorkItem] = [:]
-    private static let snapBackDebounce: TimeInterval = 0.2
+    var scheduleAfter: GeometrySettler.Schedule = { delay, action in
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: action)
+    }
+    var geometryNow: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    var readWindowFrame: (AXUIElement) -> CGRect? = AX.frame
+    var readWindowPosition: (AXUIElement) -> CGPoint? = AX.position
+    var readWindowSubrole: (AXUIElement) -> String? = AX.subrole
+    var writeWindowPosition: (AXUIElement, CGPoint) -> Bool = AX.setPosition
+    var systemFocusProvider: (() -> SystemFocusSnapshot?)?
+    var focusWorkspaceSwitcher: ((String) -> Void)?
+    var bundleIDForPID: (pid_t) -> String? = { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier }
+    var setAppHidden: (pid_t, Bool) -> Void = { AX.setAppHidden($0, $1) }
+    var focusedWindowForAdoption: (SystemFocusSnapshot) -> DiscoveredWindow? = { focus in
+        let app = AXUIElementCreateApplication(focus.pid)
+        guard let element: AXUIElement = AX.attribute(app, kAXFocusedWindowAttribute),
+              AX.windowID(element) == focus.windowID, WindowDiscovery.isManageable(element) else { return nil }
+        return DiscoveredWindow(pid: focus.pid, element: element, id: focus.windowID)
+    }
+    private var geometrySettlers: [CGWindowID: GeometrySettler] = [:]
+    private var refusedGeometry: [CGWindowID: (episode: Int, target: CGRect, actual: CGRect)] = [:]
     private static let snapBackTolerance: CGFloat = 4
     private let recoveryQueue = DispatchQueue(label: "i3wm-osx.recovery", qos: .utility)
     private var recoveryInFlight = false
@@ -175,7 +191,7 @@ final class WindowManager {
         if let existing = windowsByID[id] { return existing }
         let runningApp = NSRunningApplication(processIdentifier: pid)
         let appName = runningApp?.localizedName ?? ""
-        let bundleID = runningApp?.bundleIdentifier
+        let bundleID = bundleIDForPID(pid)
         let title = entry.title
         let subrole = entry.subrole ?? "?"
         let size = entry.frame?.size ?? .zero
@@ -186,6 +202,8 @@ final class WindowManager {
         adoptionCountByPID[pid, default: 0] += 1
         if shouldFloat(window: mw, subrole: entry.subrole) {
             mw.isFloating = true
+            mw.automaticallyFloatedDialog = mw.hasGeometryQuirk && entry.subrole == kAXDialogSubrole
+                && explicitFloatingState(window: mw, isDialog: true) == nil
             mw.savedFloatingFrame = mw.lastKnownFrame
             floatingWindows.insert(id)
         }
@@ -206,37 +224,30 @@ final class WindowManager {
         }
         containerByWindowID[id] = leaf
         observe(pid: pid, element: element, recovering: recovering)
-        if mw.hasGeometryQuirk { scheduleGeometrySettle(id: id) }
+        scheduleAutomaticFloatingChecks(mw)
         return mw
     }
 
-    // Gecko (Firefox/Zen) re-applies its own remembered geometry once, shortly
-    // after a window opens — XULStore at window creation plus SessionStore on a
-    // zero-delay timer that fires after chrome loads — landing AFTER our first
-    // tile and knocking the window out of place. Counter it with exactly ONE
-    // re-tile after that restore lands. Strictly one-shot per window open; NOT
-    // wired into the move/resize observer — a reactive loop there fought Gecko's
-    // own tab/devtools animations last time and made things jitter worse.
-    private func scheduleGeometrySettle(id: CGWindowID) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-            guard let self,
-                  let mw = self.windowsByID[id], mw.hasGeometryQuirk,
-                  !mw.isFloating, !mw.hiddenByUs,
-                  self.containerByWindowID[id] != nil else { return }
-            // Re-run the whole layout instead of stamping this window's cached
-            // c.rect: a focus/tab switch since adopt can leave that rect stale or
-            // mark the window an inactive (parked) tab, and applyAllLayouts re-tiles
-            // or re-parks it correctly and handles a fullscreen sibling. The
-            // hasGeometryQuirk re-check guards a recycled CGWindowID that now maps
-            // to an unrelated window.
-            self.applyAllLayouts()
+    private func applyFrame(_ window: ManagedWindow, frame: CGRect) {
+        let settler: GeometrySettler
+        if let existing = geometrySettlers[window.id] {
+            settler = existing
+        } else {
+            settler = GeometrySettler(now: geometryNow, schedule: scheduleAfter) { [weak self, weak window] in
+                guard let self, let window, self.windowsByID[window.id] === window else { return false }
+                return self.reconcileGeometry(id: window.id)
+            }
+            geometrySettlers[window.id] = settler
         }
+        settler.applied(needsSettle: window.hasGeometryQuirk && !window.isFloating)
+        window.apply(frame: frame)
     }
 
     func release(id: CGWindowID) {
         guard let mw = windowsByID.removeValue(forKey: id) else { return }
         Logger.info("release: [\(mw.appName)] \(mw.title.isEmpty ? "<untitled>" : mw.title) (id=\(id))")
-        snapBackWork.removeValue(forKey: id)?.cancel()
+        geometrySettlers.removeValue(forKey: id)?.cancel()
+        refusedGeometry.removeValue(forKey: id)
         floatingWindows.remove(id)
         if fullscreenWindow == id { fullscreenWindow = nil }
         if let c = containerByWindowID.removeValue(forKey: id) {
@@ -245,16 +256,67 @@ final class WindowManager {
         }
     }
 
-    private func shouldFloat(window: ManagedWindow, subrole: String?) -> Bool {
-        let isDialog = subrole == kAXDialogSubrole
-        for rule in config.forWindow {
-            if matches(window: window, criteria: rule.criteria) {
-                let cmd = rule.command.lowercased()
-                if isDialog && cmd.contains("floating disable") { return false }
-                if cmd.contains("floating enable") || cmd.contains("floating toggle") { return true }
+    private func explicitFloatingState(window: ManagedWindow, isDialog: Bool) -> Bool? {
+        for rule in config.forWindow where matches(window: window, criteria: rule.criteria) {
+            let cmd = rule.command.lowercased()
+            if isDialog && cmd.contains("floating disable") { return false }
+            if cmd.contains("floating enable") || cmd.contains("floating toggle") { return true }
+        }
+        return nil
+    }
+
+    private func applyAutomaticFloatingRule(_ window: ManagedWindow, enabled: Bool) -> Bool {
+        window.automaticallyFloatedDialog = false
+        guard window.isFloating != enabled else { return false }
+        window.isFloating = enabled
+        if enabled {
+            window.savedFloatingFrame = window.savedFloatingFrame ?? window.lastKnownFrame
+            floatingWindows.insert(window.id)
+        } else {
+            finishAutomaticTiling(window)
+        }
+        return true
+    }
+
+    private func finishAutomaticTiling(_ window: ManagedWindow) {
+        window.isFloating = false
+        window.savedFloatingFrame = nil
+        floatingWindows.remove(window.id)
+        guard let container = containerByWindowID[window.id], let parent = container.parent else { return }
+        let tiledSiblings = parent.children.filter { $0 !== container && !($0.window?.isFloating ?? false) }
+        container.fraction = tiledSiblings.isEmpty
+            ? 1 : tiledSiblings.reduce(0) { $0 + $1.fraction } / CGFloat(tiledSiblings.count)
+        parent.fixFractions()
+    }
+
+    func scheduleAutomaticFloatingChecks(_ window: ManagedWindow) {
+        guard window.automaticallyFloatedDialog else { return }
+        for delay in [0.5, 1.0, 2.0] {
+            scheduleAfter(delay) { [weak self, weak window] in
+                guard let self, let window, self.windowsByID[window.id] === window else { return }
+                if self.reconcileAutomaticFloating(window) { self.applyAllLayouts() }
             }
         }
-        return isDialog
+    }
+
+    @discardableResult
+    func reconcileAutomaticFloating(_ window: ManagedWindow) -> Bool {
+        guard window.automaticallyFloatedDialog, window.isFloating else { return false }
+        if let enabled = explicitFloatingState(window: window, isDialog: true) {
+            return applyAutomaticFloatingRule(window, enabled: enabled)
+        }
+        guard !window.hiddenByUs,
+              let container = containerByWindowID[window.id], let workspace = workspaceContaining(container),
+              outputs.contains(where: { $0.activeWorkspace === workspace }),
+              readWindowSubrole(window.element) == kAXStandardWindowSubrole else { return false }
+        window.automaticallyFloatedDialog = false
+        finishAutomaticTiling(window)
+        return true
+    }
+
+    private func shouldFloat(window: ManagedWindow, subrole: String?) -> Bool {
+        let isDialog = subrole == kAXDialogSubrole
+        return explicitFloatingState(window: window, isDialog: isDialog) ?? isDialog
     }
 
     func matches(window: ManagedWindow, criteria: [String: String]) -> Bool {
@@ -398,6 +460,9 @@ final class WindowManager {
     }
 
     func applyAllLayouts() {
+        for window in windowsByID.values where window.automaticallyFloatedDialog {
+            reconcileAutomaticFloating(window)
+        }
         bar?.setHidden(fullscreenWindowVisible)
         let ctx = LayoutContext(
             innerGap: config.innerGap,
@@ -409,7 +474,7 @@ final class WindowManager {
         for out in outputs {
             guard let ws = out.activeWorkspace else { continue }
             if let fsID = fullscreenWindow, let mw = windowsByID[fsID] {
-                mw.apply(frame: out.visibleFrame)
+                applyFrame(mw, frame: out.visibleFrame)
                 continue
             }
             LayoutEngine.compute(workspace: ws.tree, in: out.visibleFrame, ctx: ctx)
@@ -420,7 +485,7 @@ final class WindowManager {
                   let container = containerByWindowID[id], let workspace = workspaceContaining(container),
                   outputs.contains(where: { $0.activeWorkspace === workspace }) else { continue }
             if let saved = mw.savedFloatingFrame {
-                mw.apply(frame: saved)
+                applyFrame(mw, frame: saved)
             }
         }
     }
@@ -428,9 +493,9 @@ final class WindowManager {
     private func applyTreeFrames(_ c: Container) {
         if let w = c.window {
             if w.isFloating {
-                if let f = w.savedFloatingFrame { w.apply(frame: f) }
+                if let f = w.savedFloatingFrame { applyFrame(w, frame: f) }
             } else if fullscreenWindow != w.id {
-                w.apply(frame: c.rect)
+                applyFrame(w, frame: c.rect)
             }
             // Un-hide AFTER positioning so the window doesn't briefly flash
             // at its prior offscreen rect. hiddenByUs may mean alpha=0 OR
@@ -443,14 +508,18 @@ final class WindowManager {
 
     func currentWorkspace() -> Workspace { ledger.current ?? ledger.workspaces.first! }
 
-    func focusContainer(_ c: Container) {
+    @discardableResult
+    func focusContainer(_ c: Container) -> Bool {
+        let selectionChanged = changesTabbedSelection(c)
         focused = c
         c.parent?.bumpFocus(c)
+        if selectionChanged { applyAllLayouts() }
         if let win = c.window {
             intentFocus(win)
             if config.mouseFollowsFocus { warpMouseToFocus(c) }
         }
         bar?.refresh()
+        return selectionChanged
     }
 
     /// Records the focus intent so `handleExternalFocus` can recognize and
@@ -489,14 +558,15 @@ final class WindowManager {
     func handleExternalFocus(
         windowID id: CGWindowID,
         source: ExternalFocusSource = .focusedWindowNotification,
-        deferred: Bool = false
+        deferred: Bool = false,
+        validatedReveal: Bool = false
     ) {
         guard let win = windowsByID[id], let c = containerByWindowID[id] else { return }
         guard let target = workspaceContaining(c), let targetOutput = target.output else { return }
         let now = Date().timeIntervalSince1970
         let decision = FocusTransitionPolicy.decideExternalFocus(
             event: SystemFocusSnapshot(pid: win.pid, windowID: win.id),
-            system: currentSystemFocus(),
+            system: systemFocusProvider == nil ? currentSystemFocus() : systemFocusProvider?(),
             targetWorkspaceName: target.name,
             targetOutputID: targetOutput.id,
             activeWorkspaceByOutputID: Dictionary(
@@ -505,7 +575,7 @@ final class WindowManager {
                 }
             ),
             source: source,
-            targetIsHiddenOffscreen: win.hiddenByUs && isOffscreenHidden(win)
+            targetIsHiddenOffscreen: !validatedReveal && win.hiddenByUs && isOffscreenHidden(win)
         )
         switch decision {
         case .ignore:
@@ -513,8 +583,10 @@ final class WindowManager {
         case .focusVisibleWorkspace:
             if ledger.current !== target { pendingSplit = .none }
             ledger.setCurrent(target)
+            let selectionChanged = changesTabbedSelection(c)
             focused = c
             c.parent?.bumpFocus(c)
+            if selectionChanged { applyAllLayouts() }
             bar?.refresh()
             return
         case .switchWorkspace:
@@ -525,26 +597,41 @@ final class WindowManager {
                now - intentFocusAt < Self.intentFocusGracePeriod {
                 return
             }
-            // hiddenByUs + on-screen means the app undid our soft hide, so the
-            // current system focus is genuine and focus-follow should reveal it.
-            if win.hiddenByUs {
-                CGS.setAlpha(win.id, 1)
-                win.hiddenByUs = false
-            }
             // Opening a new window of an app that already has windows elsewhere
             // first focuses its old window. Wait briefly for the new window so
             // it opens here instead of dragging us to the old one's workspace.
             if !deferred {
                 let pid = win.pid
                 let count = adoptionCountByPID[pid, default: 0]
-                DispatchQueue.main.asyncAfter(deadline: .now() + Self.newWindowGracePeriod) { [weak self] in
-                    guard let self, self.adoptionCountByPID[pid, default: 0] == count else { return }
-                    self.handleExternalFocus(windowID: id, source: source, deferred: true)
+                scheduleAfter(Self.newWindowGracePeriod) { [weak self, weak win] in
+                    guard let self else { return }
+                    defer { self.reassertHiddenWindows(pid: pid) }
+                    guard let win, self.windowsByID[id] === win,
+                          self.adoptionCountByPID[pid, default: 0] == count else { return }
+                    self.handleExternalFocus(windowID: id, source: source, deferred: true, validatedReveal: true)
                 }
                 return
             }
             Logger.info("focus-follow: \(describe(c)) is on ws \(target.name) — switching")
-            switchWorkspace(name: target.name)
+            if let focusWorkspaceSwitcher { focusWorkspaceSwitcher(target.name) }
+            else { switchWorkspace(name: target.name) }
+        }
+    }
+
+    private func changesTabbedSelection(_ container: Container) -> Bool {
+        var child = container
+        while let parent = child.parent {
+            if (parent.layout == .tabbed || parent.layout == .stacking), parent.lastFocusedChild !== child {
+                return true
+            }
+            child = parent
+        }
+        return false
+    }
+
+    private func reassertHiddenWindows(pid: pid_t) {
+        for window in windowsByID.values where window.pid == pid && window.hiddenByUs {
+            reassertHideIfDrifted(id: window.id)
         }
     }
 
@@ -715,7 +802,7 @@ final class WindowManager {
     private static let onscreenThreshold: CGFloat = -29000
 
     private func isOffscreenHidden(_ mw: ManagedWindow) -> Bool {
-        guard let pos = AX.position(mw.element) else { return false }
+        guard let pos = readWindowPosition(mw.element) else { return false }
         return pos.x < Self.onscreenThreshold && pos.y < Self.onscreenThreshold
     }
 
@@ -727,7 +814,7 @@ final class WindowManager {
     /// other windows on visible workspaces, so we can't `setAppHidden` it.
     private func parkOffscreen(_ mw: ManagedWindow) {
         CGS.setAlpha(mw.id, 0)
-        AX.setPosition(mw.element, Self.hiddenPosition)
+        _ = writeWindowPosition(mw.element, Self.hiddenPosition)
     }
 
     /// Brave Private tabs / Bitwarden popups / similar Chromium-internal
@@ -780,36 +867,26 @@ final class WindowManager {
         parkOffscreen(mw)
     }
 
-    /// i3 won't let you mouse-move or -resize a tiled window. macOS can't block
-    /// the drag, so we snap the window back to its computed slot once the drag
-    /// settles. Three things would otherwise feed back, all defused by
-    /// suppressSnapBackUntil (stamped in apply()) plus the debounce:
-    ///   - our own apply() emits moved/resized → inside the suppression window
-    ///   - an app refusing a min-size and bouncing back → same, within suppression
-    ///   - Gecko's tab/devtools resize animation → the debounce collapses the
-    ///     stream to one snap after it stops, instead of fighting each frame
     func snapBackIfDrifted(id: CGWindowID) {
-        guard let mw = windowsByID[id], !mw.isFloating, !mw.hiddenByUs,
-              fullscreenWindow != id,
-              let c = containerByWindowID[id], let ws = workspaceContaining(c),
-              visibleWorkspaceIDs().contains(ObjectIdentifier(ws)),
-              c.rect.width > 1, c.rect.height > 1 else { return }
-        if Date().timeIntervalSince1970 < mw.suppressSnapBackUntil { return }
-        guard let actual = AX.frame(mw.element), drifted(actual, from: c.rect) else { return }
+        geometrySettlers[id]?.geometryChanged()
+    }
 
-        snapBackWork[id]?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.snapBackWork[id] = nil
-            guard let mw = self.windowsByID[id], !mw.isFloating, !mw.hiddenByUs,
-                  self.fullscreenWindow != id,
-                  let c = self.containerByWindowID[id],
-                  c.rect.width > 1, c.rect.height > 1,
-                  let actual = AX.frame(mw.element), self.drifted(actual, from: c.rect) else { return }
-            mw.apply(frame: c.rect)
+    private func reconcileGeometry(id: CGWindowID) -> Bool {
+        guard let window = windowsByID[id], !window.isFloating, !window.hiddenByUs,
+              let container = containerByWindowID[id], let workspace = workspaceContaining(container),
+              visibleWorkspaceIDs().contains(ObjectIdentifier(workspace)) else { return false }
+        let target = window.lastKnownFrame
+        guard target.width > 1, target.height > 1,
+              let actual = readWindowFrame(window.element) else { return false }
+        guard drifted(actual, from: target) else { return false }
+        let episode = geometrySettlers[id]?.episode ?? 0
+        if let refused = refusedGeometry[id], refused.episode == episode, refused.target == target,
+           !drifted(actual, from: refused.actual) {
+            return false
         }
-        snapBackWork[id] = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.snapBackDebounce, execute: work)
+        refusedGeometry[id] = (episode, target, actual)
+        window.apply(frame: target)
+        return true
     }
 
     private func drifted(_ a: CGRect, from b: CGRect) -> Bool {
@@ -834,9 +911,10 @@ final class WindowManager {
     private func showWindow(_ mw: ManagedWindow) {
         // Either path — unhide the app and restore alpha. Both are no-ops if
         // they were already in the right state.
-        AX.setAppHidden(mw.pid, false)
+        setAppHidden(mw.pid, false)
         CGS.setAlpha(mw.id, 1)
         mw.hiddenByUs = false
+        scheduleAutomaticFloatingChecks(mw)
 
         // Unhiding the whole app also reveals sibling windows of this app on
         // inactive workspaces. Re-hide those via the per-window mechanism.
@@ -905,40 +983,45 @@ final class WindowManager {
     }
 
     func syncFocusFromSystem() {
-        guard let app = NSWorkspace.shared.frontmostApplication else { return }
-        let pid = app.processIdentifier
-        let appElem = AXUIElementCreateApplication(pid)
-        guard let win: AXUIElement = AX.attribute(appElem, kAXFocusedWindowAttribute) else { return }
-        guard let id = AX.windowID(win), id != 0 else { return }
-        if let c = containerByWindowID[id] {
+        if resolveSystemFocus() { applyAllLayouts() }
+    }
+
+    /// Returns true when the resolved focus needs a layout that has not been applied yet.
+    private func resolveSystemFocus() -> Bool {
+        guard let system = systemFocusProvider == nil ? currentSystemFocus() : systemFocusProvider?() else { return false }
+        let id = system.windowID
+        if let c = containerByWindowID[id], c.window?.pid == system.pid {
             // Apps lag updating `kAXFocusedWindowAttribute` after our hide —
             // Brave keeps reporting its now-offscreen previously-focused
             // window. Trusting that would point `focused` at a container
             // the user can't see, so subsequent move/kill act on the wrong
             // window.
             if let ws = workspaceContaining(c) {
-                guard visibleWorkspaceIDs().contains(ObjectIdentifier(ws)) else { return }
+                guard visibleWorkspaceIDs().contains(ObjectIdentifier(ws)) else { return false }
                 if ledger.current !== ws {
                     pendingSplit = .none
                     ledger.setCurrent(ws)
                 }
             }
-            if focused !== c {
+            let selectionChanged = changesTabbedSelection(c)
+            if focused !== c || selectionChanged {
                 Logger.debug("sync focus: \(describe(focused)) → \(describe(c))")
                 focused = c
                 c.parent?.bumpFocus(c)
             }
-            return
+            return selectionChanged
         }
         // System has focus on a window we haven't adopted — try to pick it up.
-        if WindowDiscovery.isManageable(win) {
-            adopt(element: win, pid: pid, id: id)
+        if let entry = focusedWindowForAdoption(system), entry.id == id, entry.pid == system.pid {
+            adopt(entry, into: currentWorkspace())
             if let c = containerByWindowID[id] {
                 focused = c
                 c.parent?.bumpFocus(c)
                 Logger.info("sync focus: adopted previously-unknown \(describe(c))")
+                return true
             }
         }
+        return false
     }
 
     func directionalFocus(_ d: Direction) {
@@ -950,8 +1033,7 @@ final class WindowManager {
         }
         let leaf = target.deepestFocusedLeaf()
         Logger.info("focus \(d): \(describe(cur)) → \(describe(leaf))")
-        focusContainer(leaf)
-        applyAllLayouts()
+        if !focusContainer(leaf) { applyAllLayouts() }
     }
 
     func neighbor(of c: Container, direction d: Direction) -> Container? {
@@ -1170,9 +1252,28 @@ final class WindowManager {
         applyAllLayouts()
     }
 
+    func setFloating(_ enabled: Bool) {
+        syncFocusForFloatingCommand()
+        guard let container = focused, let window = container.window, window.isFloating != enabled else { return }
+        changeFloating(container)
+    }
+
     func toggleFloating() {
-        syncFocusFromSystem()
-        guard let cur = focused, let mw = cur.window else { return }
+        syncFocusForFloatingCommand()
+        guard let container = focused else { return }
+        changeFloating(container)
+    }
+
+    /// The sync layout must not let an automatic role check reclassify the target before the command reads it.
+    private func syncFocusForFloatingCommand() {
+        let layoutOwed = resolveSystemFocus()
+        focused?.window?.automaticallyFloatedDialog = false
+        if layoutOwed { applyAllLayouts() }
+    }
+
+    private func changeFloating(_ cur: Container) {
+        guard let mw = cur.window else { return }
+        mw.automaticallyFloatedDialog = false
         Logger.info("float \(mw.isFloating ? "off" : "on"): \(describe(cur))")
         // Toggle the flag only — the container stays in its workspace tree
         // either way, so the per-window-per-workspace invariant holds.
