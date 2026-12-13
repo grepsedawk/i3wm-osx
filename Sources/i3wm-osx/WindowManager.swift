@@ -379,21 +379,37 @@ final class WindowManager {
         }
     }
 
+    @discardableResult
+    private func wrapInContainer(_ target: Container, layout: Layout) -> Container? {
+        guard let parent = target.parent else { return nil }
+        let savedFractions = parent.children.map { ($0, $0.fraction) }
+        let wrapper = Container(kind: .split)
+        wrapper.layout = layout
+        let idx = parent.indexOf(target) ?? 0
+        let targetFraction = target.fraction
+        parent.remove(target)
+        for (sibling, frac) in savedFractions where sibling !== target {
+            sibling.fraction = frac
+        }
+        wrapper.fraction = targetFraction
+        parent.add(wrapper, at: idx)
+        wrapper.add(target)
+        return wrapper
+    }
+
     private func wrapAndInsert(_ leaf: Container, near focus: Container, orientation: Orientation) {
         guard let parent = focus.parent else { return }
-        let parentLayout = Orientation.from(parent.layout)
-        if parentLayout == orientation {
+        let matchesSplit = (parent.layout == .splitH && orientation == .horizontal)
+            || (parent.layout == .splitV && orientation == .vertical)
+        if matchesSplit {
             let idx = (parent.indexOf(focus) ?? -1) + 1
             parent.add(leaf, at: idx)
             return
         }
-        let split = Container(kind: .split)
-        split.layout = orientation == .horizontal ? .splitH : .splitV
-        let idx = parent.indexOf(focus) ?? 0
-        parent.remove(focus)
-        parent.add(split, at: idx)
-        split.add(focus)
-        split.add(leaf)
+        let layout: Layout = orientation == .horizontal ? .splitH : .splitV
+        if let split = wrapInContainer(focus, layout: layout) {
+            split.add(leaf)
+        }
     }
 
     private func removeContainer(_ c: Container) {
@@ -503,10 +519,43 @@ final class WindowManager {
             if w.hiddenByUs { showWindow(w) }
             return
         }
-        for child in c.children { applyTreeFrames(child) }
+        let orderedChildren = c.layout == .stacking ? c.childrenInFocusOrder : c.children
+        for child in orderedChildren {
+            applyTreeFrames(child)
+        }
     }
 
     func currentWorkspace() -> Workspace { ledger.current ?? ledger.workspaces.first! }
+
+    private func findContainer(id: Int, in container: Container) -> Container? {
+        if container.id == id { return container }
+        for child in container.children {
+            if let hit = findContainer(id: id, in: child) { return hit }
+        }
+        return nil
+    }
+
+    func focusContainer(id: Int) {
+        let visibleWorkspaces: [Workspace]
+        if outputs.isEmpty {
+            visibleWorkspaces = ledger.current.map { [$0] } ?? ledger.workspaces
+        } else {
+            visibleWorkspaces = outputs.compactMap(\.activeWorkspace)
+        }
+        for ws in visibleWorkspaces {
+            guard let target = findContainer(id: id, in: ws.tree) else { continue }
+            if ledger.current !== ws {
+                pendingSplit = .none
+                ledger.setCurrent(ws)
+            }
+            let leaf = target.deepestFocusedLeaf()
+            if let branch = stackedBranch(containing: leaf) {
+                raiseStackedSubtree(branch, excluding: leaf)
+            }
+            if !focusContainer(leaf) { applyAllLayouts() }
+            return
+        }
+    }
 
     @discardableResult
     func focusContainer(_ c: Container) -> Bool {
@@ -1024,6 +1073,26 @@ final class WindowManager {
         return false
     }
 
+    private func stackedBranch(containing container: Container) -> Container? {
+        var result: Container?
+        var cur = container
+        while let parent = cur.parent {
+            if parent.layout == .stacking {
+                result = cur
+            }
+            cur = parent
+        }
+        return result
+    }
+
+    private func raiseStackedSubtree(_ subtree: Container, excluding leaf: Container) {
+        let excludedID = leaf.window?.id
+        for w in subtree.activeVisibleWindows() where !w.isFloating && w.id != excludedID {
+            NSRunningApplication(processIdentifier: w.pid)?.activate(options: [])
+            AX.raise(w.element)
+        }
+    }
+
     func directionalFocus(_ d: Direction) {
         syncFocusFromSystem()
         guard let cur = focused else { Logger.info("focus \(d): no current window"); return }
@@ -1033,22 +1102,63 @@ final class WindowManager {
         }
         let leaf = target.deepestFocusedLeaf()
         Logger.info("focus \(d): \(describe(cur)) → \(describe(leaf))")
+        if let branch = stackedBranch(containing: leaf) {
+            raiseStackedSubtree(branch, excluding: leaf)
+        }
         if !focusContainer(leaf) { applyAllLayouts() }
     }
 
     func neighbor(of c: Container, direction d: Direction) -> Container? {
+        let skipFloating = !c.isFloatingWindow
+        var wrapCandidate: (siblings: [Container], index: Int)?
         var cur = c
         while let parent = cur.parent {
             let parentOrient = Orientation.from(parent.layout)
-            if parentOrient == d.orientation, let idx = parent.indexOf(cur) {
-                let target = idx + (d.positive ? 1 : -1)
-                if target >= 0 && target < parent.children.count {
-                    return parent.children[target]
+            if parentOrient == d.orientation {
+                let siblings = skipFloating ? parent.tileableChildren : parent.children
+                if let idx = siblings.firstIndex(where: { $0 === cur }) {
+                    let target = idx + (d.positive ? 1 : -1)
+                    if target >= 0 && target < siblings.count {
+                        return siblings[target]
+                    }
+                    if wrapCandidate == nil, parent.layout == .stacking, siblings.count > 1 {
+                        wrapCandidate = (siblings, idx)
+                    }
                 }
             }
             cur = parent
         }
+        if let (siblings, idx) = wrapCandidate {
+            let wrapped = (idx + (d.positive ? 1 : -1) + siblings.count) % siblings.count
+            return siblings[wrapped]
+        }
         return nil
+    }
+
+    private func insertIntoContainer(_ cur: Container, container target: Container, direction d: Direction) {
+        let insertIdx: Int
+        if Orientation.from(target.layout) == d.orientation {
+            insertIdx = d.positive ? 0 : target.children.count
+        } else if let active = target.lastFocusedChild, let activeIdx = target.indexOf(active) {
+            insertIdx = activeIdx + 1
+        } else {
+            insertIdx = target.children.count
+        }
+        let sourceParent = cur.parent
+        sourceParent?.remove(cur)
+        cur.fraction = 0
+        target.add(cur, at: insertIdx)
+        target.bumpFocus(cur)
+        if let sp = sourceParent { collapseIfRedundant(sp) }
+        applyAllLayouts()
+        let leaf = cur.deepestFocusedLeaf()
+        if let branch = stackedBranch(containing: leaf) {
+            raiseStackedSubtree(branch, excluding: leaf)
+        }
+        if target.layout == .stacking, let win = leaf.window {
+            intentFocus(win)
+        }
+        bar?.refresh()
     }
 
     func directionalMove(_ d: Direction) {
@@ -1057,17 +1167,28 @@ final class WindowManager {
         guard let parent = cur.parent else { return }
         Logger.info("move \(d): \(describe(cur))")
         let parentOrient = Orientation.from(parent.layout)
-        if parentOrient == d.orientation, let idx = parent.indexOf(cur) {
-            let target = idx + (d.positive ? 1 : -1)
-            if target >= 0 && target < parent.children.count {
-                // Swap fractions in lockstep with positions so visual sizes
-                // stay attached to the windows, not the slots.
-                let f = parent.children[idx].fraction
-                parent.children[idx].fraction = parent.children[target].fraction
-                parent.children[target].fraction = f
-                parent.children.swapAt(idx, target)
-                applyAllLayouts()
-                return
+        if parentOrient == d.orientation {
+            let siblings = cur.isFloatingWindow ? parent.children : parent.tileableChildren
+            if let idx = siblings.firstIndex(where: { $0 === cur }) {
+                let targetIdx = idx + (d.positive ? 1 : -1)
+                if targetIdx >= 0 && targetIdx < siblings.count {
+                    let sibling = siblings[targetIdx]
+                    if !sibling.isWindow {
+                        insertIntoContainer(cur, container: sibling, direction: d)
+                        return
+                    }
+                    if let curIdx = parent.indexOf(cur), let sibIdx = parent.indexOf(sibling) {
+                        // Swap fractions in lockstep with positions so visual sizes
+                        // stay attached to the windows, not the slots.
+                        let f = parent.children[curIdx].fraction
+                        parent.children[curIdx].fraction = parent.children[sibIdx].fraction
+                        parent.children[sibIdx].fraction = f
+                        parent.children.swapAt(curIdx, sibIdx)
+                        applyAllLayouts()
+                        bar?.refresh()
+                    }
+                    return
+                }
             }
         }
         var ancestor: Container? = cur.parent
@@ -1078,9 +1199,14 @@ final class WindowManager {
                     let target = idx + (d.positive ? 1 : 0)
                     let sourceParent = cur.parent
                     cur.parent?.remove(cur)
+                    cur.fraction = 0
                     aParent.add(cur, at: target)
+                    if aParent.layout == .stacking {
+                        aParent.bumpFocus(cur)
+                    }
                     if let sp = sourceParent { collapseIfRedundant(sp) }
                     applyAllLayouts()
+                    bar?.refresh()
                     return
                 }
             }
@@ -1098,6 +1224,8 @@ final class WindowManager {
         if Orientation.from(ws.layout) == d.orientation {
             return
         }
+        guard ws.tileableChildren.count > 1 else { return }
+        let savedFocusOrder = ws.focusOrder
         let inner = Container(kind: .split)
         inner.layout = ws.layout
         let kids = ws.children
@@ -1105,6 +1233,11 @@ final class WindowManager {
         ws.layout = d.orientation == .horizontal ? .splitH : .splitV
         ws.add(inner)
         for c in kids { inner.add(c) }
+        let childIDs = Set(inner.children.map(\.id))
+        inner.focusOrder = savedFocusOrder.filter { childIDs.contains($0) }
+        for child in inner.children where !inner.focusOrder.contains(child.id) {
+            inner.focusOrder.append(child.id)
+        }
         let sourceParent = cur.parent
         cur.parent?.remove(cur)
         ws.add(cur, at: d.positive ? 1 : 0)
@@ -1121,6 +1254,7 @@ final class WindowManager {
             for c in inner.children { c.fraction = eq }
         }
         applyAllLayouts()
+        bar?.refresh()
     }
 
     func switchWorkspace(name: String) {
@@ -1180,6 +1314,9 @@ final class WindowManager {
         let leaf = workspace.tree.deepestFocusedLeaf()
         if let window = leaf.window {
             focused = leaf
+            if let branch = stackedBranch(containing: leaf) {
+                raiseStackedSubtree(branch, excluding: leaf)
+            }
             intentFocus(window)
             if config.mouseFollowsFocus { warpMouseToFocus(leaf) }
         } else {
@@ -1222,25 +1359,103 @@ final class WindowManager {
         focused?.window?.close()
     }
 
+    private func resolveLayout(_ name: String, current: Layout) -> Layout? {
+        let trimmed = name.trimmingCharacters(in: .whitespaces).lowercased()
+        switch trimmed {
+        case "splith", "default": return .splitH
+        case "splitv": return .splitV
+        case "tabbed": return .tabbed
+        case "stacking": return .stacking
+        case "toggle", "toggle split":
+            return current == .splitH ? .splitV : .splitH
+        case "toggle all":
+            let cycle: [Layout] = [.splitH, .splitV, .stacking, .tabbed]
+            if let idx = cycle.firstIndex(of: current) {
+                return cycle[(idx + 1) % cycle.count]
+            }
+            return cycle[0]
+        default:
+            let tokens = trimmed.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+            guard tokens.first == "toggle", tokens.count > 1 else { return nil }
+            var cycle: [Layout] = []
+            for tok in tokens.dropFirst() {
+                switch tok {
+                case "split": cycle.append(contentsOf: [.splitH, .splitV])
+                case "splith": cycle.append(.splitH)
+                case "splitv": cycle.append(.splitV)
+                case "stacking": cycle.append(.stacking)
+                case "tabbed": cycle.append(.tabbed)
+                case "all": cycle.append(contentsOf: [.splitH, .splitV, .stacking, .tabbed])
+                default: break
+                }
+            }
+            guard !cycle.isEmpty else { return nil }
+            if let idx = cycle.firstIndex(of: current) {
+                return cycle[(idx + 1) % cycle.count]
+            }
+            return cycle[0]
+        }
+    }
+
     func setLayout(_ name: String) {
         syncFocusFromSystem()
         guard let cur = focused, let parent = cur.parent else { return }
-        switch name {
-        case "splith": parent.layout = .splitH
-        case "splitv": parent.layout = .splitV
-        case "tabbed": parent.layout = .tabbed
-        case "stacking": parent.layout = .stacking
-        case "toggle":
-            parent.layout = parent.layout == .splitH ? .splitV : .splitH
-        case "toggle split":
-            parent.layout = parent.layout == .splitH ? .splitV : .splitH
-        default: break
+        guard let nextLayout = resolveLayout(name, current: parent.layout) else { return }
+
+        let targetContainer: Container
+        if pendingSplit != .none, (nextLayout == .stacking || nextLayout == .tabbed),
+           let stack = wrapInContainer(cur, layout: nextLayout) {
+            pendingSplit = .none
+            targetContainer = stack
+        } else {
+            parent.layout = nextLayout
+            targetContainer = parent
+        }
+
+        if targetContainer.layout == .stacking {
+            targetContainer.bumpFocus(cur)
         }
         applyAllLayouts()
+        if targetContainer.layout == .stacking {
+            let leaf = cur.deepestFocusedLeaf()
+            raiseStackedSubtree(cur, excluding: leaf)
+            if let win = leaf.window {
+                intentFocus(win)
+            }
+        }
+        bar?.refresh()
     }
 
     func split(_ orient: Orientation) {
-        pendingSplit = orient
+        syncFocusFromSystem()
+        if orient == .none {
+            pendingSplit = .none
+            return
+        }
+        let targetLayout: Layout = orient == .horizontal ? .splitH : .splitV
+        guard let cur = focused else {
+            pendingSplit = orient
+            return
+        }
+        guard let parent = cur.parent else {
+            if cur.tileableChildren.count <= 1 && (cur.layout == .splitH || cur.layout == .splitV) {
+                cur.layout = targetLayout
+                applyAllLayouts()
+                bar?.refresh()
+            } else {
+                pendingSplit = orient
+            }
+            return
+        }
+        if (parent.layout == .splitH || parent.layout == .splitV) && parent.tileableChildren.count <= 1 {
+            parent.layout = targetLayout
+            applyAllLayouts()
+            bar?.refresh()
+            return
+        }
+        wrapInContainer(cur, layout: targetLayout)
+        applyAllLayouts()
+        bar?.refresh()
     }
 
     func toggleFullscreen() {
@@ -1307,17 +1522,24 @@ final class WindowManager {
         var node: Container = cur
         var matchedParent: Container? = nil
         while let p = node.parent {
-            if Orientation.from(p.layout) == direction.orientation, p.children.count >= 2 {
+            let matchesAxis = (direction.orientation == .horizontal && p.layout == .splitH)
+                || (direction.orientation == .vertical && p.layout == .splitV)
+            if matchesAxis, p.tileableChildren.count >= 2 {
                 matchedParent = p
                 break
             }
             node = p
         }
-        guard let parent = matchedParent, let idx = parent.indexOf(node) else {
+        guard let parent = matchedParent else {
             Logger.info("resize \(direction): no axis-matching ancestor for \(describe(cur))")
             return
         }
-        let n = parent.children.count
+        let siblings = parent.tileableChildren
+        guard let idx = siblings.firstIndex(where: { $0 === node }) else {
+            Logger.info("resize \(direction): node not tileable in parent for \(describe(cur))")
+            return
+        }
+        let n = siblings.count
         let span = direction.orientation == .horizontal ? parent.rect.width : parent.rect.height
         let delta: CGFloat = pixels > 0 ? pixels / max(span, 1) : ppt / 100.0
         let signed: CGFloat = direction.positive ? +delta : -delta
@@ -1335,7 +1557,7 @@ final class WindowManager {
             return
         }
         let me = node
-        let other = parent.children[neighborIdx]
+        let other = siblings[neighborIdx]
         // Directional semantic: the directional key moves the shared edge
         // in the key's direction. If the neighbor is on the *positive*
         // side of me (idx+1, below/right), moving the shared edge in the

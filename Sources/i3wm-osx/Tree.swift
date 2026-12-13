@@ -68,6 +68,12 @@ final class Container {
         if case .window(let w) = kind { return w } else { return nil }
     }
 
+    var isFloatingWindow: Bool { window?.isFloating ?? false }
+
+    var tileableChildren: [Container] {
+        children.filter { !$0.isFloatingWindow }
+    }
+
     func add(_ child: Container, at index: Int? = nil) {
         // A reparent that drops a node inside its own subtree makes the tree
         // cyclic, and every walk (collectWindows, layout, focus) then recurses
@@ -135,6 +141,23 @@ final class Container {
         parent?.bumpFocus(self)
     }
 
+    var childrenInFocusOrder: [Container] {
+        let tracked = Set(focusOrder)
+        var ordered: [Container] = []
+        var seen = Set<Int>()
+        for child in children where !tracked.contains(child.id) {
+            if seen.insert(child.id).inserted {
+                ordered.append(child)
+            }
+        }
+        for id in focusOrder {
+            if let child = children.first(where: { $0.id == id }), seen.insert(child.id).inserted {
+                ordered.append(child)
+            }
+        }
+        return ordered
+    }
+
     func isDescendant(of other: Container) -> Bool {
         var p = parent
         while let cur = p {
@@ -149,6 +172,16 @@ final class Container {
         if let w = window { out.append(w) }
         for c in children { out.append(contentsOf: c.collectWindows()) }
         return out
+    }
+
+    func activeVisibleWindows() -> [ManagedWindow] {
+        if let w = window { return [w] }
+        switch layout {
+        case .splitH, .splitV:
+            return children.flatMap { $0.activeVisibleWindows() }
+        case .tabbed, .stacking:
+            return lastFocusedChild?.activeVisibleWindows() ?? []
+        }
     }
 
     func deepestFocusedLeaf() -> Container {
@@ -203,7 +236,7 @@ enum LayoutEngine {
         // Floating leaves don't participate in tile flow — their containers
         // stay in the tree (for workspace-association) but they don't take up
         // tile space.
-        let tileable = container.children.filter { !($0.window?.isFloating ?? false) }
+        let tileable = container.tileableChildren
         let n = tileable.count
         if n == 0 { return }
         let totalGap = gap * CGFloat(max(n - 1, 0))
@@ -246,24 +279,19 @@ enum LayoutEngine {
     private static func placeTabbed(container: Container, rect: CGRect, ctx: LayoutContext, leafCount: Int) {
         let tabHeight: CGFloat = 22
         let inner = CGRect(x: rect.minX, y: rect.minY + tabHeight, width: rect.width, height: rect.height - tabHeight)
-        placeFocusedChild(container: container, rect: inner, ctx: ctx, leafCount: leafCount)
-    }
-
-    private static func placeStacked(container: Container, rect: CGRect, ctx: LayoutContext, leafCount: Int) {
-        let titleH: CGFloat = 18
-        let stackH = titleH * CGFloat(container.children.count)
-        let inner = CGRect(x: rect.minX, y: rect.minY + stackH, width: rect.width, height: max(rect.height - stackH, 0))
-        placeFocusedChild(container: container, rect: inner, ctx: ctx, leafCount: leafCount)
-    }
-
-    private static func placeFocusedChild(container: Container, rect: CGRect, ctx: LayoutContext, leafCount: Int) {
         let active = container.lastFocusedChild
         for child in container.children {
             if child === active {
-                applyLayout(container: child, rect: rect, ctx: ctx, leafCount: leafCount)
+                applyLayout(container: child, rect: inner, ctx: ctx, leafCount: leafCount)
             } else {
-                applyLayout(container: child, rect: CGRect(x: -10000, y: -10000, width: rect.width, height: rect.height), ctx: ctx, leafCount: leafCount)
+                applyLayout(container: child, rect: CGRect(x: -10000, y: -10000, width: inner.width, height: inner.height), ctx: ctx, leafCount: leafCount)
             }
+        }
+    }
+
+    private static func placeStacked(container: Container, rect: CGRect, ctx: LayoutContext, leafCount: Int) {
+        for child in container.children {
+            applyLayout(container: child, rect: rect, ctx: ctx, leafCount: leafCount)
         }
     }
 }

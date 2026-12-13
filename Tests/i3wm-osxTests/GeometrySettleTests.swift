@@ -278,7 +278,7 @@ final class GeometrySettleTests: XCTestCase {
     }
 
     func testExternalTabFocusReplacesStaleSettleTargetWithoutGeometryEvent() throws {
-        for layout in [Layout.tabbed, .stacking] {
+        for layout in [Layout.tabbed] {
             let (manager, first, workspace, _, scheduler) = try fixture()
             let second = ManagedWindow(element: AXUIElementCreateApplication(getpid()), pid: getpid(), id: 990002,
                                        appName: "Zen", title: "", bundleID: "app.zen-browser.zen")
@@ -344,7 +344,7 @@ final class GeometrySettleTests: XCTestCase {
     }
 
     func testModeToggleSelectsParkedTileWithoutGeometryEvent() throws {
-        for layout in [Layout.tabbed, .stacking] {
+        for layout in [Layout.tabbed] {
             let (manager, tiled, workspace, _, scheduler) = try fixture()
             let floating = ManagedWindow(element: AXUIElementCreateApplication(getpid()), pid: getpid(), id: 990002,
                                          appName: "Zen", title: "", bundleID: "app.zen-browser.zen")

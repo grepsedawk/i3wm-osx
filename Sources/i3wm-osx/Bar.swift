@@ -457,6 +457,93 @@ func onscreenAppWindowFrames(_ windows: [[String: Any]]) -> [CGRect] {
     }
 }
 
+struct StackIndicatorItem: Equatable {
+    var containerID: Int
+    var label: String
+    var isFocused: Bool
+}
+
+struct StackIndicatorState: Equatable {
+    var activeIndex: Int
+    var items: [StackIndicatorItem]
+}
+
+private func truncateStackLabel(_ label: String, limit: Int = 18) -> String {
+    guard label.count > limit else { return label }
+    return String(label.prefix(max(limit - 1, 0))) + "…"
+}
+
+func stackIndicator(for workspace: Workspace, focused: Container?) -> StackIndicatorState? {
+    let anchor: Container
+    if let f = focused, (f === workspace.tree || f.isDescendant(of: workspace.tree)), !f.isFloatingWindow {
+        anchor = f
+    } else {
+        anchor = workspace.tree.deepestFocusedLeaf()
+    }
+
+    var stack: Container?
+    var activeChild: Container?
+    if anchor.layout == .stacking {
+        stack = anchor
+        activeChild = anchor.childrenInFocusOrder.last(where: { !$0.isFloatingWindow })
+    } else {
+        var cur = anchor
+        while let parent = cur.parent {
+            if parent.layout == .stacking {
+                stack = parent
+                activeChild = cur
+                break
+            }
+            cur = parent
+        }
+    }
+
+    guard let stack else { return nil }
+    let slots = stack.tileableChildren
+    guard !slots.isEmpty else { return nil }
+
+    if activeChild == nil || activeChild?.isFloatingWindow == true {
+        activeChild = stack.childrenInFocusOrder.last(where: { !$0.isFloatingWindow }) ?? slots.last
+    }
+
+    var leafAppCounts: [String: Int] = [:]
+    for slot in slots {
+        if let w = slot.window, !w.appName.isEmpty {
+            leafAppCounts[w.appName, default: 0] += 1
+        }
+    }
+
+    let items = slots.map { slot -> StackIndicatorItem in
+        let rawLabel: String
+        if let w = slot.window {
+            let base = !w.appName.isEmpty ? w.appName : (!w.title.isEmpty ? w.title : "Window")
+            if !w.appName.isEmpty, leafAppCounts[w.appName, default: 0] >= 2, !w.title.isEmpty {
+                rawLabel = "\(base): \(w.title)"
+            } else {
+                rawLabel = base
+            }
+        } else {
+            let activeWindows = slot.activeVisibleWindows().filter { !$0.isFloating }
+            let sourceWindows = activeWindows.isEmpty ? slot.collectWindows().filter { !$0.isFloating } : activeWindows
+            var seenApps = Set<String>()
+            var names: [String] = []
+            for w in sourceWindows where !w.appName.isEmpty {
+                if seenApps.insert(w.appName).inserted {
+                    names.append(w.appName)
+                }
+            }
+            rawLabel = names.isEmpty ? "Split" : names.joined(separator: "+")
+        }
+        return StackIndicatorItem(
+            containerID: slot.id,
+            label: truncateStackLabel(rawLabel),
+            isFocused: slot === activeChild
+        )
+    }
+    let activeIndex = items.firstIndex(where: \.isFocused) ?? 0
+    return StackIndicatorState(activeIndex: activeIndex, items: items)
+}
+
 final class BarWindow: NSPanel {
     let view: BarView
     let displayFrame: CGRect
@@ -509,6 +596,7 @@ final class BarView: NSView {
     weak var controller: BarController?
     weak var screenRef: NSScreen?
     private var pillRects: [(NSRect, String)] = []
+    private var stackItemRects: [(NSRect, Int)] = []
 
     override var isFlipped: Bool { false }
 
@@ -518,10 +606,31 @@ final class BarView: NSView {
             controller?.manager?.switchWorkspace(name: name)
             return
         }
+        for (r, id) in stackItemRects where r.contains(p) {
+            controller?.manager?.focusContainer(id: id)
+            return
+        }
+    }
+
+    private func drawPill(_ text: String, rect: NSRect, font: NSFont, palette: [String], fillFallback: String) {
+        let label = text as NSString
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: hex(palette.count > 2 ? palette[2] : "#F8F8F2", fallback: .white),
+        ]
+        let textSize = label.size(withAttributes: attrs)
+        let path = NSBezierPath(roundedRect: rect, xRadius: 4, yRadius: 4)
+        hex(palette.count > 1 ? palette[1] : fillFallback, fallback: .darkGray).setFill()
+        path.fill()
+        hex(palette.first ?? fillFallback, fallback: .darkGray).setStroke()
+        path.lineWidth = 1
+        path.stroke()
+        label.draw(at: NSPoint(x: rect.minX + (rect.width - textSize.width) / 2, y: rect.minY + (rect.height - textSize.height) / 2 - 1), withAttributes: attrs)
     }
 
     override func draw(_ dirtyRect: NSRect) {
         pillRects = []
+        stackItemRects = []
         guard let ctrl = controller else { return }
         let cfg = ctrl.config
 
@@ -570,22 +679,11 @@ final class BarView: NSView {
                     : cfg.bar.colors.inactiveWorkspace
             }
 
-            let label = ws.name as NSString
-            let attrs: [NSAttributedString.Key: Any] = [
-                .font: font,
-                .foregroundColor: hex(pillColors.count > 2 ? pillColors[2] : "#F8F8F2", fallback: .white),
-            ]
-            let textSize = label.size(withAttributes: attrs)
+            let textSize = (ws.name as NSString).size(withAttributes: [.font: font])
             let minWidth = CGFloat(max(cfg.bar.workspaceMinWidth, 25))
             let pillWidth = max(textSize.width + 14, minWidth)
             let rect = NSRect(x: x, y: y + 2, width: pillWidth, height: h - 4)
-            let path = NSBezierPath(roundedRect: rect, xRadius: 4, yRadius: 4)
-            hex(pillColors.count > 1 ? pillColors[1] : "#44475A", fallback: .darkGray).setFill()
-            path.fill()
-            hex(pillColors.first ?? "#44475A", fallback: .darkGray).setStroke()
-            path.lineWidth = 1
-            path.stroke()
-            label.draw(at: NSPoint(x: rect.minX + (rect.width - textSize.width) / 2, y: rect.minY + (rect.height - textSize.height) / 2 - 1), withAttributes: attrs)
+            drawPill(ws.name, rect: rect, font: font, palette: pillColors, fillFallback: "#44475A")
             pillRects.append((rect, ws.name))
             x = rect.maxX + 4
         }
@@ -619,6 +717,41 @@ final class BarView: NSView {
             separatorGlyphWidth: separatorSize.width,
             rightEdge: bounds.width - 8
         )
+        let statusLeftEdge = layout.map { min($0.textX, $0.separatorX ?? $0.textX) }.min() ?? (bounds.width - 8)
+
+        let outputWS = mgr?.outputs.first(where: { $0.screen === screen })?.activeWorkspace ?? curWS
+        if let ws = outputWS, let stack = stackIndicator(for: ws, focused: mgr?.focused) {
+            let maxX = statusLeftEdge - 12
+            var stackX = x + 4
+            let activePalette = cfg.bar.colors.activeWorkspace.isEmpty
+                ? ["#282A36", "#44475A", "#F8F8F2"]
+                : cfg.bar.colors.activeWorkspace
+            let focusedPalette = cfg.bar.colors.focusedWorkspace.isEmpty
+                ? ["#44475A", "#44475A", "#F8F8F2"]
+                : cfg.bar.colors.focusedWorkspace
+            let inactivePalette = cfg.bar.colors.inactiveWorkspace.isEmpty
+                ? ["#282A36", "#282A36", "#BFBFBF"]
+                : cfg.bar.colors.inactiveWorkspace
+
+            let badge = "stack \(stack.activeIndex + 1)/\(stack.items.count)"
+            let badgeSize = (badge as NSString).size(withAttributes: [.font: font])
+            let badgeRect = NSRect(x: stackX, y: y + 2, width: badgeSize.width + 12, height: h - 4)
+            if badgeRect.maxX <= maxX {
+                drawPill(badge, rect: badgeRect, font: font, palette: activePalette, fillFallback: "#44475A")
+                stackX = badgeRect.maxX + 4
+
+                for item in stack.items {
+                    let palette = item.isFocused ? focusedPalette : inactivePalette
+                    let itemSize = (item.label as NSString).size(withAttributes: [.font: font])
+                    let itemRect = NSRect(x: stackX, y: y + 2, width: itemSize.width + 12, height: h - 4)
+                    guard itemRect.maxX <= maxX else { break }
+                    drawPill(item.label, rect: itemRect, font: font, palette: palette, fillFallback: "#44475A")
+                    stackItemRects.append((itemRect, item.containerID))
+                    stackX = itemRect.maxX + 4
+                }
+            }
+        }
+
         for item in layout {
             let text = texts[item.blockIndex]
             let size = sizes[item.blockIndex]

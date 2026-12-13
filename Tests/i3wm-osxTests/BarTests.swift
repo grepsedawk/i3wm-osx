@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import XCTest
 @testable import i3wm_osx
 
@@ -260,6 +261,121 @@ final class BarTests: XCTestCase {
         assertColor(pango, in: "7d", occurrence: 1, hex: 0x50fa7b)
         assertColor(pango, in: "+9%", occurrence: 1, hex: 0xff5555)
         XCTAssertEqual(twoBlocks[0].boundaryWidth(separatorGlyphWidth: 7), 0)
+    }
+
+    func testStackIndicatorReturnsNilOutsideStackAndOnNonStackedSibling() {
+        let ws = Workspace(name: "1", number: 1)
+        ws.tree.layout = .splitH
+        let browser = makeBarWindowContainer(id: 4001, appName: "Zen", title: "Docs")
+        let stack = Container(kind: .split)
+        stack.layout = .stacking
+        let video = makeBarWindowContainer(id: 4002, appName: "IINA", title: "Clip")
+        let term = makeBarWindowContainer(id: 4003, appName: "Ghostty", title: "Shell")
+        ws.tree.add(browser)
+        ws.tree.add(stack)
+        stack.add(video)
+        stack.add(term)
+
+        XCTAssertNil(stackIndicator(for: ws, focused: browser))
+        XCTAssertNotNil(stackIndicator(for: ws, focused: video))
+    }
+
+    func testStackIndicatorReturnsOrderedSlotsAndTracksActiveFocus() {
+        let ws = Workspace(name: "1", number: 1)
+        ws.tree.layout = .stacking
+        let video = makeBarWindowContainer(id: 4011, appName: "IINA", title: "Movie")
+        let browser = makeBarWindowContainer(id: 4012, appName: "Zen", title: "Live")
+        let term = makeBarWindowContainer(id: 4013, appName: "Ghostty", title: "nvim")
+        ws.tree.add(video)
+        ws.tree.add(browser)
+        ws.tree.add(term)
+
+        let firstState = stackIndicator(for: ws, focused: video)
+        XCTAssertEqual(firstState, StackIndicatorState(activeIndex: 0, items: [
+            StackIndicatorItem(containerID: video.id, label: "IINA", isFocused: true),
+            StackIndicatorItem(containerID: browser.id, label: "Zen", isFocused: false),
+            StackIndicatorItem(containerID: term.id, label: "Ghostty", isFocused: false),
+        ]))
+
+        ws.tree.bumpFocus(term)
+        let thirdState = stackIndicator(for: ws, focused: term)
+        XCTAssertEqual(thirdState?.activeIndex, 2)
+        XCTAssertEqual(thirdState?.items.map(\.isFocused), [false, false, true])
+    }
+
+    func testStackIndicatorDisambiguatesDuplicateAppNamesAndTruncatesLabels() {
+        let ws = Workspace(name: "1", number: 1)
+        ws.tree.layout = .stacking
+        let g1 = makeBarWindowContainer(id: 4021, appName: "Ghostty", title: "~/Code/i3wm-osx/Sources")
+        let g2 = makeBarWindowContainer(id: 4022, appName: "Ghostty", title: "logs")
+        let other = makeBarWindowContainer(id: 4023, appName: "IINA", title: "Video")
+        ws.tree.add(g1)
+        ws.tree.add(g2)
+        ws.tree.add(other)
+
+        let state = stackIndicator(for: ws, focused: g1)
+        XCTAssertEqual(state?.items.map(\.label), [
+            "Ghostty: ~/Code/i…",
+            "Ghostty: logs",
+            "IINA",
+        ])
+    }
+
+    func testStackIndicatorSummarizesNestedSplitSlots() {
+        let ws = Workspace(name: "1", number: 1)
+        ws.tree.layout = .stacking
+        let split = Container(kind: .split)
+        split.layout = .splitH
+        let video = makeBarWindowContainer(id: 4031, appName: "IINA", title: "A")
+        let browser = makeBarWindowContainer(id: 4032, appName: "Zen", title: "B")
+        let term = makeBarWindowContainer(id: 4033, appName: "Ghostty", title: "C")
+        ws.tree.add(split)
+        ws.tree.add(term)
+        split.add(video)
+        split.add(browser)
+
+        let state = stackIndicator(for: ws, focused: video)
+        XCTAssertEqual(state, StackIndicatorState(activeIndex: 0, items: [
+            StackIndicatorItem(containerID: split.id, label: "IINA+Zen", isFocused: true),
+            StackIndicatorItem(containerID: term.id, label: "Ghostty", isFocused: false),
+        ]))
+    }
+
+    func testStackIndicatorSkipsFloatingWindows() {
+        let ws = Workspace(name: "1", number: 1)
+        ws.tree.layout = .stacking
+        let video = makeBarWindowContainer(id: 4041, appName: "IINA", title: "A")
+        let floating = makeBarWindowContainer(id: 4042, appName: "Finder", title: "Float", floating: true)
+        let term = makeBarWindowContainer(id: 4043, appName: "Ghostty", title: "B")
+        ws.tree.add(video)
+        ws.tree.add(floating)
+        ws.tree.add(term)
+        ws.tree.bumpFocus(video)
+        ws.tree.bumpFocus(floating)
+
+        let state = stackIndicator(for: ws, focused: floating)
+        XCTAssertEqual(state, StackIndicatorState(activeIndex: 0, items: [
+            StackIndicatorItem(containerID: video.id, label: "IINA", isFocused: true),
+            StackIndicatorItem(containerID: term.id, label: "Ghostty", isFocused: false),
+        ]))
+    }
+
+    private func makeBarWindowContainer(
+        id: CGWindowID,
+        appName: String,
+        title: String,
+        floating: Bool = false
+    ) -> Container {
+        let window = ManagedWindow(
+            element: AXUIElementCreateApplication(getpid()),
+            pid: getpid(),
+            id: id,
+            appName: appName,
+            title: title,
+            bundleID: nil
+        )
+        window.isFloating = floating
+        return Container(kind: .window(window))
     }
 
     private func assertColor(
