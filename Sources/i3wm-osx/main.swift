@@ -27,7 +27,7 @@ if args.contains("--help") || args.contains("-h") {
 }
 
 if args.contains("--version") {
-    print("i3wm-osx 0.5.2")
+    print("i3wm-osx 0.5.3")
     exit(0)
 }
 
