@@ -257,8 +257,8 @@ final class IPCServer {
 
     private func versionJSON() -> String {
         return jsonString([
-            "major": 0, "minor": 5, "patch": 1,
-            "human_readable": "i3wm-osx 0.5.1",
+            "major": 0, "minor": 5, "patch": 2,
+            "human_readable": "i3wm-osx 0.5.2",
             "loaded_config_file_name": configProvider?().sourcePath ?? "",
         ])
     }
