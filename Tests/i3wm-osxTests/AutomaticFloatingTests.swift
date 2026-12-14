@@ -137,7 +137,7 @@ final class AutomaticFloatingTests: XCTestCase {
         XCTAssertTrue(stale.isFloating)
     }
 
-    func testFloatingCommandSelectingTabActsOnVisibleAutomaticFloatingState() throws {
+    func testFloatingCommandSelectingStackActsOnVisibleAutomaticFloatingState() throws {
         for command in ["floating toggle", "floating enable", "floating disable"] {
             let (manager, scheduler) = try fixture()
             manager.readWindowSubrole = { _ in kAXDialogSubrole }
@@ -146,10 +146,10 @@ final class AutomaticFloatingTests: XCTestCase {
             defer { stopObserving(manager) }
             let tiledContainer = manager.containerByWindowID[tiled.id]!
             let dialogContainer = manager.containerByWindowID[dialog.id]!
-            let tabs = try XCTUnwrap(tiledContainer.parent)
-            XCTAssertTrue(dialogContainer.parent === tabs)
-            tabs.layout = .tabbed
-            tabs.bumpFocus(tiledContainer)
+            let stack = try XCTUnwrap(tiledContainer.parent)
+            XCTAssertTrue(dialogContainer.parent === stack)
+            stack.layout = .stacking
+            stack.bumpFocus(tiledContainer)
             manager.focused = tiledContainer
             manager.applyAllLayouts()
             XCTAssertTrue(dialog.isFloating, command)
@@ -171,7 +171,8 @@ final class AutomaticFloatingTests: XCTestCase {
             XCTAssertEqual(dialog.isFloating, floats, command)
             if !floats {
                 XCTAssertGreaterThan(dialog.lastKnownFrame.minX, -10000, command)
-                XCTAssertEqual(tiled.lastKnownFrame.minX, -10000, command)
+                XCTAssertEqual(dialog.lastKnownFrame, tiled.lastKnownFrame, command)
+                XCTAssertTrue(stack.lastFocusedChild === dialogContainer, command)
             }
             if command == "floating toggle" {
                 manager.toggleFloating()

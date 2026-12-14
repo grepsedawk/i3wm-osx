@@ -37,7 +37,7 @@ current process in place, so launchd does not create an extra KeepAlive copy.
 
 What works:
 
-- Tree-based tiling (splith, splitv, tabbed, stacking) with i3 layout semantics
+- Tree-based tiling (splith, splitv, stacking) with i3 layout semantics
 - Numbered workspaces with `workspace_auto_back_and_forth`
 - Multi-monitor "outputs"
 - i3 config parser: `set $var`, `bindsym`, `exec[_always]`, `for_window`, `mode`, gaps, bar block and colors

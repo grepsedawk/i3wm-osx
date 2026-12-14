@@ -4,7 +4,6 @@ import CoreGraphics
 enum Layout: String {
     case splitH = "splith"
     case splitV = "splitv"
-    case tabbed
     case stacking
 }
 
@@ -12,7 +11,7 @@ enum Orientation { case horizontal, vertical, none
 
     static func from(_ layout: Layout) -> Orientation {
         switch layout {
-        case .splitH, .tabbed: return .horizontal
+        case .splitH: return .horizontal
         case .splitV, .stacking: return .vertical
         }
     }
@@ -179,7 +178,7 @@ final class Container {
         switch layout {
         case .splitH, .splitV:
             return children.flatMap { $0.activeVisibleWindows() }
-        case .tabbed, .stacking:
+        case .stacking:
             return lastFocusedChild?.activeVisibleWindows() ?? []
         }
     }
@@ -225,8 +224,6 @@ enum LayoutEngine {
             placeSplit(container: container, rect: rect, axis: .horizontal, gap: gap, ctx: ctx, leafCount: leafCount)
         case .splitV:
             placeSplit(container: container, rect: rect, axis: .vertical, gap: gap, ctx: ctx, leafCount: leafCount)
-        case .tabbed:
-            placeTabbed(container: container, rect: rect, ctx: ctx, leafCount: leafCount)
         case .stacking:
             placeStacked(container: container, rect: rect, ctx: ctx, leafCount: leafCount)
         }
@@ -273,19 +270,6 @@ enum LayoutEngine {
             applyLayout(container: child, rect: r, ctx: ctx, leafCount: leafCount)
             // No gap added after the last child.
             cursor += size + (isLast ? 0 : gap)
-        }
-    }
-
-    private static func placeTabbed(container: Container, rect: CGRect, ctx: LayoutContext, leafCount: Int) {
-        let tabHeight: CGFloat = 22
-        let inner = CGRect(x: rect.minX, y: rect.minY + tabHeight, width: rect.width, height: rect.height - tabHeight)
-        let active = container.lastFocusedChild
-        for child in container.children {
-            if child === active {
-                applyLayout(container: child, rect: inner, ctx: ctx, leafCount: leafCount)
-            } else {
-                applyLayout(container: child, rect: CGRect(x: -10000, y: -10000, width: inner.width, height: inner.height), ctx: ctx, leafCount: leafCount)
-            }
         }
     }
 

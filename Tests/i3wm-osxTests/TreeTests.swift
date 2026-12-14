@@ -6,43 +6,6 @@ import XCTest
 final class TreeTests: XCTestCase {
     private let context = LayoutContext(innerGap: 0, outerGap: 0, smartGaps: false, barInset: 0, barAtBottom: false)
 
-    func testTabbedFocusPlacesOnlyActiveSubtreeOnscreen() {
-        let workspace = Container(kind: .workspace)
-        workspace.layout = .tabbed
-        let first = Container(kind: .split)
-        let second = Container(kind: .split)
-        let nested = Container(kind: .split)
-        workspace.add(first)
-        workspace.add(second)
-        first.add(nested)
-        first.bumpFocus(nested)
-        let available = CGRect(x: 50, y: 100, width: 400, height: 300)
-        let visible = CGRect(x: 50, y: 122, width: 400, height: 278)
-        let parked = CGRect(x: -10000, y: -10000, width: 400, height: 278)
-
-        LayoutEngine.compute(workspace: workspace, in: available, ctx: context)
-        XCTAssertEqual(first.rect, visible)
-        XCTAssertEqual(nested.rect, visible)
-        XCTAssertEqual(second.rect, parked)
-        XCTAssertTrue(workspace.deepestFocusedLeaf() === nested)
-
-        workspace.bumpFocus(second)
-        LayoutEngine.compute(workspace: workspace, in: available, ctx: context)
-        XCTAssertEqual(first.rect, parked)
-        XCTAssertEqual(nested.rect, parked)
-        XCTAssertEqual(second.rect, visible)
-        XCTAssertTrue(workspace.deepestFocusedLeaf() === second)
-    }
-
-    func testTabbedShortContainerPreservesNegativeHeight() {
-        let workspace = Container(kind: .workspace)
-        workspace.layout = .tabbed
-        let child = Container(kind: .split)
-        workspace.add(child)
-        LayoutEngine.compute(workspace: workspace, in: CGRect(x: 0, y: 0, width: 100, height: 10), ctx: context)
-        XCTAssertEqual(child.rect.size.height, -12)
-    }
-
     func testStackedLayoutOverlapsAllChildrenInFullRect() {
         let workspace = Container(kind: .workspace)
         workspace.layout = .stacking
@@ -236,7 +199,7 @@ final class TreeTests: XCTestCase {
         XCTAssertNil(mgr.neighbor(of: right, direction: .right))
     }
 
-    func testActiveVisibleWindowsFiltersInactiveTabAndStackBranches() {
+    func testActiveVisibleWindowsFiltersInactiveStackBranches() {
         let root = Container(kind: .workspace)
         root.layout = .splitH
 
@@ -248,21 +211,21 @@ final class TreeTests: XCTestCase {
         stack.add(activeStack)
         stack.bumpFocus(activeStack)
 
-        let tabbed = Container(kind: .split)
-        tabbed.layout = .tabbed
-        let inactiveTab = makeWindowContainer(id: 3003)
+        let nestedStack = Container(kind: .split)
+        nestedStack.layout = .stacking
+        let inactiveNested = makeWindowContainer(id: 3003)
         let nestedSplit = Container(kind: .split)
         nestedSplit.layout = .splitV
         let topPane = makeWindowContainer(id: 3004)
         let bottomPane = makeWindowContainer(id: 3005)
-        tabbed.add(inactiveTab)
-        tabbed.add(nestedSplit)
+        nestedStack.add(inactiveNested)
+        nestedStack.add(nestedSplit)
         nestedSplit.add(topPane)
         nestedSplit.add(bottomPane)
-        tabbed.bumpFocus(nestedSplit)
+        nestedStack.bumpFocus(nestedSplit)
 
         root.add(stack)
-        root.add(tabbed)
+        root.add(nestedStack)
 
         XCTAssertEqual(root.activeVisibleWindows().map(\.id), [3002, 3004, 3005])
     }
@@ -548,8 +511,9 @@ final class TreeTests: XCTestCase {
         toggleWS.tree.add(t)
         mgr.focused = t
 
-        mgr.setLayout("toggle all")
-        XCTAssertEqual(toggleWS.tree.layout, .tabbed)
+        mgr.setLayout("tabbed")
+        XCTAssertEqual(toggleWS.tree.layout, .stacking)
+
         mgr.setLayout("toggle all")
         XCTAssertEqual(toggleWS.tree.layout, .splitH)
         mgr.setLayout("toggle all")

@@ -559,7 +559,7 @@ final class WindowManager {
 
     @discardableResult
     func focusContainer(_ c: Container) -> Bool {
-        let selectionChanged = changesTabbedSelection(c)
+        let selectionChanged = changesStackedSelection(c)
         focused = c
         c.parent?.bumpFocus(c)
         if selectionChanged { applyAllLayouts() }
@@ -632,7 +632,7 @@ final class WindowManager {
         case .focusVisibleWorkspace:
             if ledger.current !== target { pendingSplit = .none }
             ledger.setCurrent(target)
-            let selectionChanged = changesTabbedSelection(c)
+            let selectionChanged = changesStackedSelection(c)
             focused = c
             c.parent?.bumpFocus(c)
             if selectionChanged { applyAllLayouts() }
@@ -667,10 +667,10 @@ final class WindowManager {
         }
     }
 
-    private func changesTabbedSelection(_ container: Container) -> Bool {
+    private func changesStackedSelection(_ container: Container) -> Bool {
         var child = container
         while let parent = child.parent {
-            if (parent.layout == .tabbed || parent.layout == .stacking), parent.lastFocusedChild !== child {
+            if parent.layout == .stacking, parent.lastFocusedChild !== child {
                 return true
             }
             child = parent
@@ -1052,7 +1052,7 @@ final class WindowManager {
                     ledger.setCurrent(ws)
                 }
             }
-            let selectionChanged = changesTabbedSelection(c)
+            let selectionChanged = changesStackedSelection(c)
             if focused !== c || selectionChanged {
                 Logger.debug("sync focus: \(describe(focused)) → \(describe(c))")
                 focused = c
@@ -1364,12 +1364,11 @@ final class WindowManager {
         switch trimmed {
         case "splith", "default": return .splitH
         case "splitv": return .splitV
-        case "tabbed": return .tabbed
         case "stacking": return .stacking
         case "toggle", "toggle split":
             return current == .splitH ? .splitV : .splitH
         case "toggle all":
-            let cycle: [Layout] = [.splitH, .splitV, .stacking, .tabbed]
+            let cycle: [Layout] = [.splitH, .splitV, .stacking]
             if let idx = cycle.firstIndex(of: current) {
                 return cycle[(idx + 1) % cycle.count]
             }
@@ -1384,8 +1383,7 @@ final class WindowManager {
                 case "splith": cycle.append(.splitH)
                 case "splitv": cycle.append(.splitV)
                 case "stacking": cycle.append(.stacking)
-                case "tabbed": cycle.append(.tabbed)
-                case "all": cycle.append(contentsOf: [.splitH, .splitV, .stacking, .tabbed])
+                case "all": cycle.append(contentsOf: [.splitH, .splitV, .stacking])
                 default: break
                 }
             }
@@ -1403,7 +1401,7 @@ final class WindowManager {
         guard let nextLayout = resolveLayout(name, current: parent.layout) else { return }
 
         let targetContainer: Container
-        if pendingSplit != .none, (nextLayout == .stacking || nextLayout == .tabbed),
+        if pendingSplit != .none, nextLayout == .stacking,
            let stack = wrapInContainer(cur, layout: nextLayout) {
             pendingSplit = .none
             targetContainer = stack
