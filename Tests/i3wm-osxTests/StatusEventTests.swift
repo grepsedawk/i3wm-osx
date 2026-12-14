@@ -145,4 +145,42 @@ final class StatusEventTests: XCTestCase {
         XCTAssertTrue(StatusEventMonitor.shouldEmitBatteryEvent(previous: pluggedIn, current: charged))
         XCTAssertTrue(StatusEventMonitor.shouldEmitBatteryEvent(previous: onBattery, current: lowerCapacity))
     }
+
+    func testVolumeSnapshotFilter() {
+        let mid = VolumeSnapshot(volume: 20, muted: false)
+        let louder = VolumeSnapshot(volume: 35, muted: false)
+        let muted = VolumeSnapshot(volume: 20, muted: true)
+
+        XCTAssertTrue(StatusEventMonitor.shouldEmitVolumeEvent(previous: nil, current: nil))
+        XCTAssertTrue(StatusEventMonitor.shouldEmitVolumeEvent(previous: nil, current: mid))
+        XCTAssertTrue(StatusEventMonitor.shouldEmitVolumeEvent(previous: mid, current: nil))
+        XCTAssertFalse(StatusEventMonitor.shouldEmitVolumeEvent(previous: mid, current: mid))
+        XCTAssertTrue(StatusEventMonitor.shouldEmitVolumeEvent(previous: mid, current: louder))
+        XCTAssertTrue(StatusEventMonitor.shouldEmitVolumeEvent(previous: mid, current: muted))
+    }
+
+    func testBatteryAndVolumeCacheFormattingAndWrite() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("status-cache-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let pluggedIn = BatterySnapshot(powerSource: "AC Power", isCharging: true, isCharged: false, capacity: 88)
+        let missingCap = BatterySnapshot(powerSource: "Battery Power", isCharging: false, isCharged: false, capacity: nil)
+        XCTAssertEqual(StatusEventMonitor.formatBatteryCache(pluggedIn), "88\t1\tAC Power\n")
+        XCTAssertNil(StatusEventMonitor.formatBatteryCache(missingCap))
+
+        let volume = VolumeSnapshot(volume: 20, muted: false)
+        let muted = VolumeSnapshot(volume: 0, muted: true)
+        XCTAssertEqual(StatusEventMonitor.formatVolumeCache(volume), "20\tfalse\n")
+        XCTAssertEqual(StatusEventMonitor.formatVolumeCache(muted), "0\ttrue\n")
+
+        let batteryPath = tempDir.appendingPathComponent("battery").path
+        let volumePath = tempDir.appendingPathComponent("volume").path
+        StatusEventMonitor.writeCache(try XCTUnwrap(StatusEventMonitor.formatBatteryCache(pluggedIn)), to: batteryPath)
+        StatusEventMonitor.writeCache(StatusEventMonitor.formatVolumeCache(muted), to: volumePath)
+
+        XCTAssertEqual(try String(contentsOfFile: batteryPath, encoding: .utf8), "88\t1\tAC Power\n")
+        XCTAssertEqual(try String(contentsOfFile: volumePath, encoding: .utf8), "0\ttrue\n")
+    }
 }

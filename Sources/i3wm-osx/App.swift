@@ -67,11 +67,6 @@ final class I3App {
             hotkeys.setMode(snap.mode)
         }
         Logger.info("hotkey tap: \(hotkeys.isInstalled ? "INSTALLED" : "FAILED (need Input Monitoring permission)")")
-        bar.bind(config: config, manager: manager)
-        bar.start()
-        Logger.info("bar windows: \(bar.windows.count)")
-        ipc.bind(commandHandler: { [weak self] cmd in self?.run(commandText: cmd) ?? "[]" }, manager: manager, config: { [weak self] in self?.config ?? I3Config() })
-        ipc.start()
         ssid.onWiFiChange = { [weak self] in
             self?.bar.triggerStatusRefresh(reason: StatusEventKind.wifi.rawValue)
         }
@@ -89,6 +84,11 @@ final class I3App {
         }
         monitor.start()
         statusEvents = monitor
+        bar.bind(config: config, manager: manager)
+        bar.start()
+        Logger.info("bar windows: \(bar.windows.count)")
+        ipc.bind(commandHandler: { [weak self] cmd in self?.run(commandText: cmd) ?? "[]" }, manager: manager, config: { [weak self] in self?.config ?? I3Config() })
+        ipc.start()
         // On restart, once-only `exec` directives already ran in the prior
         // instance; only `exec_always` (once=false) re-fires.
         if restoreStatePath == nil {

@@ -17,6 +17,11 @@ struct BatterySnapshot: Equatable {
     var capacity: Int?
 }
 
+struct VolumeSnapshot: Equatable {
+    var volume: Int
+    var muted: Bool
+}
+
 struct NetworkPathSnapshot: Equatable {
     var status: NWPath.Status
     var interfaces: [String]
@@ -24,6 +29,8 @@ struct NetworkPathSnapshot: Equatable {
 }
 
 final class StatusEventMonitor {
+    private let batteryCachePath: String
+    private let volumeCachePath: String
     private let onEvent: (StatusEventKind) -> Void
     private let audioQueue = DispatchQueue(label: "i3wm-osx.status-events.audio", qos: .utility)
     private let audioQueueKey = DispatchSpecificKey<UInt8>()
@@ -36,6 +43,7 @@ final class StatusEventMonitor {
     private var lastNetworkPath: NetworkPathSnapshot?
     private var observedOutputDeviceID = AudioObjectID(kAudioObjectUnknown)
     private var attachedDeviceAddresses: [AudioObjectPropertyAddress] = []
+    private var lastVolume: VolumeSnapshot?
     private var defaultDeviceListenerBlock: AudioObjectPropertyListenerBlock?
     private var deviceListenerBlock: AudioObjectPropertyListenerBlock?
 
@@ -63,7 +71,13 @@ final class StatusEventMonitor {
         ),
     ]
 
-    init(onEvent: @escaping (StatusEventKind) -> Void) {
+    init(
+        batteryCachePath: String = "/tmp/i3wm-osx-battery.\(getuid())",
+        volumeCachePath: String = "/tmp/i3wm-osx-volume.\(getuid())",
+        onEvent: @escaping (StatusEventKind) -> Void
+    ) {
+        self.batteryCachePath = batteryCachePath
+        self.volumeCachePath = volumeCachePath
         self.onEvent = onEvent
         audioQueue.setSpecific(key: audioQueueKey, value: 1)
     }
@@ -111,6 +125,68 @@ final class StatusEventMonitor {
         return previous != current
     }
 
+    static func shouldEmitVolumeEvent(previous: VolumeSnapshot?, current: VolumeSnapshot?) -> Bool {
+        if previous == nil && current == nil { return true }
+        return previous != current
+    }
+
+    static func formatBatteryCache(_ snap: BatterySnapshot) -> String? {
+        guard let cap = snap.capacity else { return nil }
+        return "\(cap)\t\(snap.isCharging ? 1 : 0)\t\(snap.powerSource)\n"
+    }
+
+    static func formatVolumeCache(_ snap: VolumeSnapshot) -> String {
+        "\(snap.volume)\t\(snap.muted ? "true" : "false")\n"
+    }
+
+    static func writeCache(_ payload: String, to path: String) {
+        _ = try? payload.write(toFile: path, atomically: true, encoding: .utf8)
+    }
+
+    static func readVolumeSnapshot(deviceID: AudioObjectID) -> VolumeSnapshot? {
+        guard deviceID != AudioObjectID(kAudioObjectUnknown) else { return nil }
+        let volumeAddresses: [AudioObjectPropertyAddress] = [
+            AudioObjectPropertyAddress(
+                mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain
+            ),
+        ] + ([0, 1, 2] as [AudioObjectPropertyElement]).map {
+            AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyVolumeScalar,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: $0
+            )
+        }
+        var scalar: Float32?
+        for var addr in volumeAddresses {
+            var value: Float32 = 0
+            var size = UInt32(MemoryLayout<Float32>.size)
+            if AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &value) == noErr {
+                scalar = value
+                break
+            }
+        }
+        guard let scalar else { return nil }
+        let volume = Int((min(max(scalar, 0), 1) * 100).rounded())
+
+        var muted = false
+        for elem: AudioObjectPropertyElement in [0, 1, 2] {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyMute,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: elem
+            )
+            var value: UInt32 = 0
+            var size = UInt32(MemoryLayout<UInt32>.size)
+            if AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &value) == noErr {
+                muted = value != 0
+                break
+            }
+        }
+        return VolumeSnapshot(volume: volume, muted: muted)
+    }
+
     private static let powerSourceCallback: IOPowerSourceCallbackType = { context in
         guard let context else { return }
         let monitor = Unmanaged<StatusEventMonitor>.fromOpaque(context).takeUnretainedValue()
@@ -118,7 +194,11 @@ final class StatusEventMonitor {
     }
 
     private func startPowerSourceMonitor() {
-        lastBattery = Self.readBatterySnapshot()
+        let initial = Self.readBatterySnapshot()
+        lastBattery = initial
+        if let initial, let payload = Self.formatBatteryCache(initial) {
+            Self.writeCache(payload, to: batteryCachePath)
+        }
         let context = Unmanaged.passUnretained(self).toOpaque()
         guard let source = IOPSNotificationCreateRunLoopSource(Self.powerSourceCallback, context)?.takeRetainedValue() else {
             return
@@ -137,8 +217,12 @@ final class StatusEventMonitor {
     private func handlePowerSourceChanged() {
         guard started else { return }
         let current = Self.readBatterySnapshot()
+        if let current, let payload = Self.formatBatteryCache(current) {
+            Self.writeCache(payload, to: batteryCachePath)
+        }
         guard Self.shouldEmitBatteryEvent(previous: lastBattery, current: current) else { return }
         lastBattery = current
+        Logger.debug("status event: battery")
         onEvent(.battery)
     }
 
@@ -158,6 +242,7 @@ final class StatusEventMonitor {
             }
             guard snap != previous else { return }
             self.lastNetworkPath = snap
+            Logger.debug("status event: wifi")
             self.onEvent(.wifi)
         }
         pathMonitor = monitor
@@ -183,7 +268,7 @@ final class StatusEventMonitor {
                 self?.handleDefaultOutputDeviceChanged()
             }
             let deviceBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-                self?.onEvent(.volume)
+                self?.handleOutputDeviceVolumeChanged()
             }
             defaultDeviceListenerBlock = defaultBlock
             deviceListenerBlock = deviceBlock
@@ -196,6 +281,13 @@ final class StatusEventMonitor {
                 defaultBlock
             )
             rebindOutputDeviceListenersOnAudioQueue()
+            if observedOutputDeviceID != AudioObjectID(kAudioObjectUnknown) {
+                let current = Self.readVolumeSnapshot(deviceID: observedOutputDeviceID)
+                lastVolume = current
+                if let current {
+                    Self.writeCache(Self.formatVolumeCache(current), to: volumeCachePath)
+                }
+            }
         }
     }
 
@@ -211,13 +303,33 @@ final class StatusEventMonitor {
                     defaultBlock
                 )
             }
+            lastVolume = nil
             defaultDeviceListenerBlock = nil
             deviceListenerBlock = nil
         }
     }
 
+    private func handleOutputDeviceVolumeChanged() {
+        guard started else { return }
+        let current = Self.readVolumeSnapshot(deviceID: observedOutputDeviceID)
+        if let current {
+            Self.writeCache(Self.formatVolumeCache(current), to: volumeCachePath)
+        }
+        guard Self.shouldEmitVolumeEvent(previous: lastVolume, current: current) else { return }
+        lastVolume = current
+        Logger.debug("status event: volume")
+        onEvent(.volume)
+    }
+
     private func handleDefaultOutputDeviceChanged() {
+        guard started else { return }
         rebindOutputDeviceListenersOnAudioQueue()
+        let current = Self.readVolumeSnapshot(deviceID: observedOutputDeviceID)
+        lastVolume = current
+        if let current {
+            Self.writeCache(Self.formatVolumeCache(current), to: volumeCachePath)
+        }
+        Logger.debug("status event: volume")
         onEvent(.volume)
     }
 
@@ -227,7 +339,7 @@ final class StatusEventMonitor {
         observedOutputDeviceID = deviceID
         for addr in Self.outputDeviceAddresses {
             var copy = addr
-            guard AudioObjectHasProperty(deviceID, &copy) else { continue }
+            // AudioObjectHasProperty returns false for wildcard elements even when listener registration succeeds.
             let status = AudioObjectAddPropertyListenerBlock(deviceID, &copy, audioQueue, block)
             if status == noErr {
                 attachedDeviceAddresses.append(addr)

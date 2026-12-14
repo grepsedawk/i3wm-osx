@@ -402,7 +402,7 @@ final class StatusFeed {
 
     init(
         command: String,
-        debounceInterval: TimeInterval = 0.1,
+        debounceInterval: TimeInterval = 0.05,
         inFlightTimeout: TimeInterval = 2.0,
         onUpdate: @escaping ([StatusBlock]) -> Void
     ) {
@@ -529,6 +529,7 @@ final class StatusFeed {
 
     private func dispatchWakeup(reason: String) {
         guard !stopped, let process, process.isRunning, let inputPipe else { return }
+        Logger.debug("status wakeup: \(reason)")
         inFlight = true
         inFlightTimer?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: stateQueue)
