@@ -402,7 +402,7 @@ final class StatusFeed {
 
     init(
         command: String,
-        debounceInterval: TimeInterval = 0.05,
+        debounceInterval: TimeInterval = 0.25,
         inFlightTimeout: TimeInterval = 2.0,
         onUpdate: @escaping ([StatusBlock]) -> Void
     ) {
@@ -507,7 +507,9 @@ final class StatusFeed {
         stateQueue.async { [weak self] in
             guard let self, !self.stopped, self.process != nil else { return }
             self.queuedReason = reason
-            guard self.debounceTimer == nil else { return }
+            self.deferredReason = nil
+            self.debounceTimer?.cancel()
+            self.debounceTimer = nil
             let timer = DispatchSource.makeTimerSource(queue: self.stateQueue)
             timer.schedule(deadline: .now() + self.dispatchInterval(self.debounceInterval))
             timer.setEventHandler { [weak self, weak timer] in
@@ -556,7 +558,7 @@ final class StatusFeed {
         inFlightTimer?.cancel()
         inFlightTimer = nil
         inFlight = false
-        guard !stopped, let nextReason = deferredReason else { return }
+        guard !stopped, debounceTimer == nil, let nextReason = deferredReason else { return }
         deferredReason = nil
         dispatchWakeup(reason: nextReason)
     }

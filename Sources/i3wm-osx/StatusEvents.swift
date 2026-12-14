@@ -217,11 +217,11 @@ final class StatusEventMonitor {
     private func handlePowerSourceChanged() {
         guard started else { return }
         let current = Self.readBatterySnapshot()
+        guard Self.shouldEmitBatteryEvent(previous: lastBattery, current: current) else { return }
+        lastBattery = current
         if let current, let payload = Self.formatBatteryCache(current) {
             Self.writeCache(payload, to: batteryCachePath)
         }
-        guard Self.shouldEmitBatteryEvent(previous: lastBattery, current: current) else { return }
-        lastBattery = current
         Logger.debug("status event: battery")
         onEvent(.battery)
     }
@@ -312,11 +312,11 @@ final class StatusEventMonitor {
     private func handleOutputDeviceVolumeChanged() {
         guard started else { return }
         let current = Self.readVolumeSnapshot(deviceID: observedOutputDeviceID)
+        guard Self.shouldEmitVolumeEvent(previous: lastVolume, current: current) else { return }
+        lastVolume = current
         if let current {
             Self.writeCache(Self.formatVolumeCache(current), to: volumeCachePath)
         }
-        guard Self.shouldEmitVolumeEvent(previous: lastVolume, current: current) else { return }
-        lastVolume = current
         Logger.debug("status event: volume")
         onEvent(.volume)
     }

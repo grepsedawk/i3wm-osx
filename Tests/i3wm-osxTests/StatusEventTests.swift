@@ -183,4 +183,40 @@ final class StatusEventTests: XCTestCase {
         XCTAssertEqual(try String(contentsOfFile: batteryPath, encoding: .utf8), "88\t1\tAC Power\n")
         XCTAssertEqual(try String(contentsOfFile: volumePath, encoding: .utf8), "0\ttrue\n")
     }
+
+    func testStatusFeedTrailingDebounceCollapsesContinuousBurst() {
+        let initExp = expectation(description: "initial status block")
+        let finalExp = expectation(description: "single trailing wakeup")
+        var received: [String] = []
+
+        let command = """
+        printf '[{"full_text":"init"}]\\n'
+        while read -r -t 10 ev; do
+          printf '[{"full_text":"woke:%s"}]\\n' "$ev"
+        done
+        """
+        let feed = StatusFeed(command: command, debounceInterval: 0.15, inFlightTimeout: 2.0) { blocks in
+            let text = blocks.map(\.text).joined()
+            received.append(text)
+            if text == "init" {
+                initExp.fulfill()
+            } else if text == "woke:v5" {
+                finalExp.fulfill()
+            }
+        }
+        defer { feed.stop() }
+        feed.start()
+
+        wait(for: [initExp], timeout: 2.0)
+        for step in 1...5 {
+            feed.triggerRefresh(reason: "v\(step)")
+            if step < 5 {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            }
+        }
+
+        wait(for: [finalExp], timeout: 1.5)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+        XCTAssertEqual(received, ["init", "woke:v5"])
+    }
 }
