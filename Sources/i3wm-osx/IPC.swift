@@ -244,6 +244,7 @@ final class IPCServer {
             dict["pid"] = Int(w.pid)
             dict["hidden_by_us"] = w.hiddenByUs
             dict["floating"] = w.isFloating
+            dict["sticky"] = w.isSticky
             dict["subrole"] = AX.subrole(w.element) ?? ""
             if let f = AX.frame(w.element) {
                 dict["ax_frame"] = ["x": f.minX, "y": f.minY, "width": f.width, "height": f.height]

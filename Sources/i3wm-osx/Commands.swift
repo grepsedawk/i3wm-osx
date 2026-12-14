@@ -19,6 +19,9 @@ enum I3Command {
     case floatingToggle
     case floatingEnable
     case floatingDisable
+    case stickyToggle
+    case stickyEnable
+    case stickyDisable
     case workspace(String)
     case workspaceNext
     case workspacePrev
@@ -101,6 +104,13 @@ enum CommandParser {
             case "toggle": return .floatingToggle
             case "enable": return .floatingEnable
             case "disable": return .floatingDisable
+            default: return nil
+            }
+        case "sticky":
+            switch rest.first {
+            case "toggle": return .stickyToggle
+            case "enable": return .stickyEnable
+            case "disable": return .stickyDisable
             default: return nil
             }
         case "workspace":
@@ -239,6 +249,9 @@ enum CommandExecutor {
         case .floatingToggle: mgr.toggleFloating(); return true
         case .floatingEnable: mgr.setFloating(true); return true
         case .floatingDisable: mgr.setFloating(false); return true
+        case .stickyToggle: mgr.toggleSticky(); return true
+        case .stickyEnable: mgr.setSticky(true); return true
+        case .stickyDisable: mgr.setSticky(false); return true
         case .workspace(let name):
             if name == "back_and_forth" {
                 if let prev = mgr.ledger.previous { mgr.switchWorkspace(name: prev.name) }

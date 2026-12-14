@@ -19,6 +19,7 @@ final class ManagedWindow {
     var title: String
     var lastKnownFrame: CGRect = .zero
     var isFloating: Bool = false
+    var isSticky: Bool = false
     var automaticallyFloatedDialog: Bool = false
     var savedFloatingFrame: CGRect?
     var fullscreen: Bool = false
@@ -136,7 +137,8 @@ enum WindowDiscovery {
                   id != 0, !knownIDs.contains(id),
                   let pid = (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
                   pid > 0,
-                  (window[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
+                  let layer = (window[kCGWindowLayer as String] as? NSNumber)?.intValue,
+                  layer == 0 || layer == Int(CGWindowLevelForKey(.floatingWindow)),
                   let bounds = window[kCGWindowBounds as String] as? NSDictionary,
                   let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary),
                   frame.width > 50, frame.height > 50 else { continue }

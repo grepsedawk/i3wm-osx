@@ -45,6 +45,15 @@ final class WindowManager {
     var readWindowFrame: (AXUIElement) -> CGRect? = AX.frame
     var readWindowPosition: (AXUIElement) -> CGPoint? = AX.position
     var readWindowSubrole: (AXUIElement) -> String? = AX.subrole
+    var readWindowTitle: (AXUIElement) -> String? = AX.title
+    var readWindowLayer: (CGWindowID) -> Int? = { id in
+        guard let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], id) as? [[String: Any]],
+              let entry = list.first else { return nil }
+        return (entry[kCGWindowLayer as String] as? NSNumber)?.intValue
+    }
+    var onscreenWindowList: () -> [[String: Any]] = {
+        CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    }
     var writeWindowPosition: (AXUIElement, CGPoint) -> Bool = AX.setPosition
     var systemFocusProvider: (() -> SystemFocusSnapshot?)?
     var focusWorkspaceSwitcher: ((String) -> Void)?
@@ -170,7 +179,13 @@ final class WindowManager {
         }
         // Register visible siblings before deciding whether the entire app can hide.
         for (window, target) in adopted where !outputs.contains(where: { $0.activeWorkspace === target }) {
-            hideWindow(window)
+            if window.isSticky {
+                if let active = target.output?.activeWorkspace ?? outputs.first?.activeWorkspace {
+                    migrateStickyWindows(from: target, to: active)
+                }
+            } else {
+                hideWindow(window)
+            }
         }
         if !adopted.isEmpty {
             applyAllLayouts()
@@ -200,11 +215,18 @@ final class WindowManager {
         if let frame = entry.frame { mw.lastKnownFrame = frame }
         windowsByID[id] = mw
         adoptionCountByPID[pid, default: 0] += 1
-        if shouldFloat(window: mw, subrole: entry.subrole) {
+        let layer = readWindowLayer(id)
+        if shouldFloat(window: mw, subrole: entry.subrole, layer: layer) {
+            let overlay = Self.isAlwaysOnTopOverlay(title: mw.title, layer: layer)
+            let sticky = shouldStick(window: mw, layer: layer)
             mw.isFloating = true
-            mw.automaticallyFloatedDialog = mw.hasGeometryQuirk && entry.subrole == kAXDialogSubrole
+            mw.isSticky = sticky
+            mw.automaticallyFloatedDialog = !sticky && !overlay
+                && mw.hasGeometryQuirk && entry.subrole == kAXDialogSubrole
                 && explicitFloatingState(window: mw, isDialog: true) == nil
-            mw.savedFloatingFrame = mw.lastKnownFrame
+            if mw.lastKnownFrame.width > 1, mw.lastKnownFrame.height > 1 {
+                mw.savedFloatingFrame = mw.lastKnownFrame
+            }
             floatingWindows.insert(id)
         }
         // Always attach a container — even floating windows belong to a
@@ -217,6 +239,10 @@ final class WindowManager {
             ws.tree.add(leaf)
             ws.tree.focusOrder = [leaf.id] + focusOrder
             Logger.info("recovered orphan: id=\(id) workspace=\(ws.name)")
+        } else if mw.isSticky {
+            let focusOrder = ws.tree.focusOrder
+            ws.tree.add(leaf)
+            ws.tree.focusOrder = [leaf.id] + focusOrder
         } else {
             attach(leaf, into: ws.tree)
             focused = leaf
@@ -256,13 +282,65 @@ final class WindowManager {
         }
     }
 
-    private func explicitFloatingState(window: ManagedWindow, isDialog: Bool) -> Bool? {
+    func explicitFloatingState(window: ManagedWindow, isDialog: Bool) -> Bool? {
         for rule in config.forWindow where matches(window: window, criteria: rule.criteria) {
             let cmd = rule.command.lowercased()
             if isDialog && cmd.contains("floating disable") { return false }
             if cmd.contains("floating enable") || cmd.contains("floating toggle") { return true }
         }
         return nil
+    }
+
+    func explicitStickyState(window: ManagedWindow) -> Bool? {
+        for rule in config.forWindow where matches(window: window, criteria: rule.criteria) {
+            let cmd = rule.command.lowercased()
+            if cmd.contains("sticky disable") { return false }
+            if cmd.contains("sticky enable") || cmd.contains("sticky toggle") { return true }
+        }
+        return nil
+    }
+
+    static func isPictureInPicture(title: String) -> Bool {
+        let normalized = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return normalized == "picture-in-picture" || normalized == "picture in picture"
+    }
+
+    static func isFloatingWindowLayer(_ layer: Int?) -> Bool {
+        guard let layer else { return false }
+        return layer >= Int(CGWindowLevelForKey(.floatingWindow))
+            && layer < Int(CGWindowLevelForKey(.dockWindow))
+    }
+
+    static func isAlwaysOnTopOverlay(title: String, layer: Int?) -> Bool {
+        isPictureInPicture(title: title) || isFloatingWindowLayer(layer)
+    }
+
+    static func hasUnmanagedFloatingOverlay(
+        pid: pid_t,
+        excluding knownIDs: Set<CGWindowID>,
+        in windows: [[String: Any]]
+    ) -> Bool {
+        let minLayer = Int(CGWindowLevelForKey(.floatingWindow))
+        let maxLayer = Int(CGWindowLevelForKey(.statusWindow))
+        for window in windows {
+            guard let ownerPID = (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  ownerPID == pid,
+                  let id = (window[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+                  !knownIDs.contains(id),
+                  let layer = (window[kCGWindowLayer as String] as? NSNumber)?.intValue,
+                  layer >= minLayer && layer <= maxLayer,
+                  let alpha = (window[kCGWindowAlpha as String] as? NSNumber)?.doubleValue,
+                  alpha > 0,
+                  let bounds = window[kCGWindowBounds as String] as? NSDictionary,
+                  let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+                  frame.width > 40 && frame.height > 40 else { continue }
+            return true
+        }
+        return false
+    }
+
+    private func shouldStick(window: ManagedWindow, layer: Int?) -> Bool {
+        explicitStickyState(window: window) ?? Self.isAlwaysOnTopOverlay(title: window.title, layer: layer)
     }
 
     private func applyAutomaticFloatingRule(_ window: ManagedWindow, enabled: Bool) -> Bool {
@@ -314,9 +392,13 @@ final class WindowManager {
         return true
     }
 
-    private func shouldFloat(window: ManagedWindow, subrole: String?) -> Bool {
+    private func shouldFloat(window: ManagedWindow, subrole: String?, layer: Int?) -> Bool {
+        let overlay = Self.isAlwaysOnTopOverlay(title: window.title, layer: layer)
         let isDialog = subrole == kAXDialogSubrole
-        return explicitFloatingState(window: window, isDialog: isDialog) ?? isDialog
+        if let explicit = explicitFloatingState(window: window, isDialog: isDialog || overlay) {
+            return explicit
+        }
+        return overlay || isDialog || (explicitStickyState(window: window) == true)
     }
 
     func matches(window: ManagedWindow, criteria: [String: String]) -> Bool {
@@ -772,6 +854,7 @@ final class WindowManager {
             AXObserverAddNotification(obs, element, kAXUIElementDestroyedNotification as CFString, refcon)
             AXObserverAddNotification(obs, element, kAXMovedNotification as CFString, refcon)
             AXObserverAddNotification(obs, element, kAXResizedNotification as CFString, refcon)
+            AXObserverAddNotification(obs, element, kAXTitleChangedNotification as CFString, refcon)
             return
         }
         var observerOut: AXObserver?
@@ -807,10 +890,17 @@ final class WindowManager {
                         mgr.applyAllLayouts()
                         mgr.bar?.refresh()
                     }
+                } else if n == kAXTitleChangedNotification as String {
+                    let id = AX.windowID(elem).flatMap { $0 == 0 ? nil : $0 }
+                        ?? mgr.windowsByID.first(where: { CFEqual($0.value.element, elem) })?.key
+                    if let id {
+                        mgr.handleTitleChanged(id: id)
+                    }
                 } else if n == kAXMovedNotification as String || n == kAXResizedNotification as String {
                     if let id = AX.windowID(elem) {
                         mgr.reassertHideIfDrifted(id: id)
                         mgr.snapBackIfDrifted(id: id)
+                        mgr.updateFloatingFrameIfNeeded(id: id)
                     }
                 }
             }
@@ -820,6 +910,7 @@ final class WindowManager {
         AXObserverAddNotification(obs, element, kAXUIElementDestroyedNotification as CFString, refcon)
         AXObserverAddNotification(obs, element, kAXMovedNotification as CFString, refcon)
         AXObserverAddNotification(obs, element, kAXResizedNotification as CFString, refcon)
+        AXObserverAddNotification(obs, element, kAXTitleChangedNotification as CFString, refcon)
         let appElem = AXUIElementCreateApplication(pid)
         if recovering { AXUIElementSetMessagingTimeout(appElem, 0.05) }
         AXObserverAddNotification(obs, appElem, kAXWindowCreatedNotification as CFString, refcon)
@@ -839,10 +930,15 @@ final class WindowManager {
     private func appHasOtherVisibleWindow(_ mw: ManagedWindow) -> Bool {
         let visibleWsIDs = visibleWorkspaceIDs()
         for other in windowsByID.values where other.pid == mw.pid && other.id != mw.id {
+            if other.isSticky && !other.hiddenByUs { return true }
             guard let c = containerByWindowID[other.id], let ws = workspaceContaining(c) else { continue }
             if visibleWsIDs.contains(ObjectIdentifier(ws)) { return true }
         }
-        return false
+        return Self.hasUnmanagedFloatingOverlay(
+            pid: mw.pid,
+            excluding: Set(windowsByID.keys),
+            in: onscreenWindowList()
+        )
     }
 
     /// Coordinates we park hidden windows at, far enough from any plausible
@@ -909,7 +1005,7 @@ final class WindowManager {
     /// window back offscreen before it bleeds through behind the current
     /// workspace.
     func reassertHideIfDrifted(id: CGWindowID) {
-        guard let mw = windowsByID[id], mw.hiddenByUs else { return }
+        guard let mw = windowsByID[id], mw.hiddenByUs, !mw.isSticky else { return }
         guard let c = containerByWindowID[id], let ws = workspaceContaining(c) else { return }
         if visibleWorkspaceIDs().contains(ObjectIdentifier(ws)) { return }
         if isOffscreenHidden(mw) { return }
@@ -918,6 +1014,38 @@ final class WindowManager {
 
     func snapBackIfDrifted(id: CGWindowID) {
         geometrySettlers[id]?.geometryChanged()
+    }
+
+    func handleTitleChanged(id: CGWindowID) {
+        guard let mw = windowsByID[id] else { return }
+        if let updatedTitle = readWindowTitle(mw.element) {
+            mw.title = updatedTitle
+        }
+        if !mw.isSticky && Self.isPictureInPicture(title: mw.title),
+           explicitFloatingState(window: mw, isDialog: true) != false,
+           explicitStickyState(window: mw) != false {
+            mw.automaticallyFloatedDialog = false
+            mw.isFloating = true
+            mw.isSticky = true
+            floatingWindows.insert(id)
+            if let frame = readWindowFrame(mw.element), frame.width > 1, frame.height > 1 {
+                mw.savedFloatingFrame = frame
+                mw.lastKnownFrame = frame
+            } else if mw.savedFloatingFrame == nil, mw.lastKnownFrame.width > 1, mw.lastKnownFrame.height > 1 {
+                mw.savedFloatingFrame = mw.lastKnownFrame
+            }
+            applyAllLayouts()
+            bar?.refresh()
+        }
+    }
+
+    func updateFloatingFrameIfNeeded(id: CGWindowID) {
+        guard let mw = windowsByID[id], mw.isFloating, !mw.hiddenByUs else { return }
+        guard let frame = readWindowFrame(mw.element),
+              frame.width > 50, frame.height > 50,
+              frame.origin.x >= Self.onscreenThreshold || frame.origin.y >= Self.onscreenThreshold else { return }
+        mw.savedFloatingFrame = frame
+        mw.lastKnownFrame = frame
     }
 
     private func reconcileGeometry(id: CGWindowID) -> Bool {
@@ -952,7 +1080,7 @@ final class WindowManager {
             // Mark this as our own hide so the AX observer doesn't treat the
             // ensuing kAXApplicationHiddenNotification as a user ⌘H press.
             pendingOurHides[mw.pid, default: 0] += 1
-            AX.setAppHidden(mw.pid, true)
+            setAppHidden(mw.pid, true)
         }
         mw.hiddenByUs = true
     }
@@ -968,7 +1096,7 @@ final class WindowManager {
         // Unhiding the whole app also reveals sibling windows of this app on
         // inactive workspaces. Re-hide those via the per-window mechanism.
         let visibleWsIDs = visibleWorkspaceIDs()
-        for other in windowsByID.values where other.pid == mw.pid && other.id != mw.id && other.hiddenByUs {
+        for other in windowsByID.values where other.pid == mw.pid && other.id != mw.id && other.hiddenByUs && !other.isSticky {
             guard let c = containerByWindowID[other.id], let ws = workspaceContaining(c) else { continue }
             if !visibleWsIDs.contains(ObjectIdentifier(ws)) {
                 parkOffscreen(other)
@@ -1289,6 +1417,12 @@ final class WindowManager {
         Logger.info("workspace: \(previous?.name ?? "?") → \(ws.name) (\(nWindows) window\(nWindows == 1 ? "" : "s"))")
         out.activeWorkspace = ws
         ledger.setCurrent(ws)
+        let previousRemainsVisible = previous.map { displaced in
+            outputs.contains { $0 !== out && $0.activeWorkspace === displaced }
+        } ?? false
+        if let previous, !previousRemainsVisible {
+            migrateStickyWindows(from: previous, to: ws)
+        }
         // Restore windows on the workspace we're showing. Order matters:
         // first re-tile (positions them correctly), then make them visible —
         // otherwise the user briefly sees them at their stale off-screen rect.
@@ -1298,11 +1432,8 @@ final class WindowManager {
         }
         // Hide windows we're leaving behind (skip ones the user minimized
         // themselves so they stay minimized when we come back).
-        let previousRemainsVisible = previous.map { displaced in
-            outputs.contains { $0 !== out && $0.activeWorkspace === displaced }
-        } ?? false
         if !previousRemainsVisible {
-            for w in (previous?.tree.collectWindows() ?? []) where !AX.isMinimized(w.element) {
+            for w in (previous?.tree.collectWindows() ?? []) where !w.isSticky && !AX.isMinimized(w.element) {
                 hideWindow(w)
             }
         }
@@ -1310,9 +1441,41 @@ final class WindowManager {
         bar?.refresh()
     }
 
+    func migrateStickyWindows(from source: Workspace, to destination: Workspace) {
+        guard source !== destination else { return }
+        let stickyContainers = collectStickyContainers(in: source.tree)
+        guard !stickyContainers.isEmpty else { return }
+        let destFocusOrder = destination.tree.focusOrder
+        for container in stickyContainers {
+            let prevParent = container.parent
+            container.parent?.remove(container)
+            destination.tree.add(container)
+            if let prevParent { collapseIfRedundant(prevParent) }
+        }
+        let existing = Set(destFocusOrder)
+        let migratedIDs = stickyContainers.map(\.id).filter { !existing.contains($0) }
+        destination.tree.focusOrder = migratedIDs + destFocusOrder
+    }
+
+    private func collectStickyContainers(in container: Container) -> [Container] {
+        if let w = container.window {
+            return w.isSticky ? [container] : []
+        }
+        return container.children.flatMap { collectStickyContainers(in: $0) }
+    }
+
+    private func focusableLeaf(in container: Container) -> Container? {
+        if let w = container.window {
+            return w.isSticky ? nil : container
+        }
+        for child in container.childrenInFocusOrder.reversed() {
+            if let hit = focusableLeaf(in: child) { return hit }
+        }
+        return nil
+    }
+
     private func restoreFocus(in workspace: Workspace) {
-        let leaf = workspace.tree.deepestFocusedLeaf()
-        if let window = leaf.window {
+        if let leaf = focusableLeaf(in: workspace.tree), let window = leaf.window {
             focused = leaf
             if let branch = stackedBranch(containing: leaf) {
                 raiseStackedSubtree(branch, excluding: leaf)
@@ -1339,7 +1502,7 @@ final class WindowManager {
         if let p = prevParent { collapseIfRedundant(p) }
 
         let destVisible = outputs.contains { $0.activeWorkspace === ws }
-        if !destVisible, let w = cur.window {
+        if !destVisible, let w = cur.window, !w.isSticky {
             hideWindow(w)
         }
 
@@ -1484,6 +1647,40 @@ final class WindowManager {
         if layoutOwed { applyAllLayouts() }
     }
 
+    func setSticky(_ enabled: Bool) {
+        syncFocusForFloatingCommand()
+        guard let container = focused, let window = container.window, window.isSticky != enabled else { return }
+        applySticky(container, enabled: enabled)
+    }
+
+    func toggleSticky() {
+        syncFocusForFloatingCommand()
+        guard let container = focused, let window = container.window else { return }
+        applySticky(container, enabled: !window.isSticky)
+    }
+
+    private func applySticky(_ cur: Container, enabled: Bool) {
+        guard let mw = cur.window else { return }
+        mw.automaticallyFloatedDialog = false
+        Logger.info("sticky \(enabled ? "on" : "off"): \(describe(cur))")
+        if enabled {
+            if !mw.isFloating {
+                mw.savedFloatingFrame = readWindowFrame(mw.element)
+                if mw.savedFloatingFrame == nil {
+                    let r = currentWorkspace().tree.rect
+                    mw.savedFloatingFrame = CGRect(x: r.midX - 300, y: r.midY - 200, width: 600, height: 400)
+                }
+                mw.isFloating = true
+                floatingWindows.insert(mw.id)
+            }
+            mw.isSticky = true
+        } else {
+            mw.isSticky = false
+        }
+        applyAllLayouts()
+        bar?.refresh()
+    }
+
     private func changeFloating(_ cur: Container) {
         guard let mw = cur.window else { return }
         mw.automaticallyFloatedDialog = false
@@ -1492,9 +1689,10 @@ final class WindowManager {
         // either way, so the per-window-per-workspace invariant holds.
         if mw.isFloating {
             mw.isFloating = false
+            mw.isSticky = false
             floatingWindows.remove(mw.id)
         } else {
-            mw.savedFloatingFrame = AX.frame(mw.element)
+            mw.savedFloatingFrame = readWindowFrame(mw.element)
             if mw.savedFloatingFrame == nil {
                 let r = currentWorkspace().tree.rect
                 mw.savedFloatingFrame = CGRect(x: r.midX - 300, y: r.midY - 200, width: 600, height: 400)

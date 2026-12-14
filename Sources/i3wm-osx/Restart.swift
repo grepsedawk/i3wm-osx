@@ -45,6 +45,7 @@ struct SavedWindowState: Codable {
     var savedFloatingFrame: SavedRect?
     var fullscreen: Bool
     var automaticallyFloatedDialog: Bool? = nil
+    var isSticky: Bool? = nil
 }
 
 struct RestartSnapshot: Codable {
@@ -103,7 +104,8 @@ enum RestartState {
                 isFloating: mw.isFloating,
                 savedFloatingFrame: mw.savedFloatingFrame.map(SavedRect.init),
                 fullscreen: mw.fullscreen,
-                automaticallyFloatedDialog: mw.automaticallyFloatedDialog
+                automaticallyFloatedDialog: mw.automaticallyFloatedDialog,
+                isSticky: mw.isSticky
             ))
         }
         return snap
@@ -255,16 +257,36 @@ extension WindowManager {
         for state in snap.windowState {
             let id = CGWindowID(state.id)
             guard let mw = windowsByID[id] else { continue }
-            mw.isFloating = state.isFloating
-            mw.automaticallyFloatedDialog = state.automaticallyFloatedDialog ?? false
-            mw.savedFloatingFrame = state.savedFloatingFrame?.cgRect
+            let restoredSticky: Bool
+            if let savedSticky = state.isSticky {
+                restoredSticky = savedSticky
+            } else if WindowManager.isAlwaysOnTopOverlay(title: mw.title, layer: readWindowLayer(mw.id)),
+                      explicitStickyState(window: mw) != false,
+                      explicitFloatingState(window: mw, isDialog: true) != false {
+                restoredSticky = true
+            } else {
+                restoredSticky = false
+            }
             mw.fullscreen = state.fullscreen
-            if state.isFloating {
+            mw.isSticky = restoredSticky
+            let fallbackFrame = mw.lastKnownFrame.width > 1 && mw.lastKnownFrame.height > 1
+                ? mw.lastKnownFrame : nil
+            if restoredSticky {
+                mw.isFloating = true
+                mw.automaticallyFloatedDialog = false
+                mw.savedFloatingFrame = state.savedFloatingFrame?.cgRect ?? fallbackFrame
                 floatingWindows.insert(id)
             } else {
-                floatingWindows.remove(id)
+                mw.isFloating = state.isFloating
+                mw.automaticallyFloatedDialog = state.automaticallyFloatedDialog ?? false
+                mw.savedFloatingFrame = state.savedFloatingFrame?.cgRect
+                if state.isFloating {
+                    floatingWindows.insert(id)
+                } else {
+                    floatingWindows.remove(id)
+                }
+                if mw.automaticallyFloatedDialog && mw.isFloating { scheduleAutomaticFloatingChecks(mw) }
             }
-            if mw.automaticallyFloatedDialog && mw.isFloating { scheduleAutomaticFloatingChecks(mw) }
         }
         if let fsID = snap.fullscreenWindow, windowsByID[CGWindowID(fsID)] != nil {
             fullscreenWindow = CGWindowID(fsID)
@@ -289,6 +311,19 @@ extension WindowManager {
 
         if let cur = ledger.current {
             focused = cur.tree.deepestFocusedLeaf()
+        }
+
+        if outputs.isEmpty, let active = ledger.current {
+            for ws in ledger.workspaces where ws !== active {
+                migrateStickyWindows(from: ws, to: active)
+            }
+        } else {
+            for out in outputs {
+                guard let active = out.activeWorkspace else { continue }
+                for ws in out.workspaces where ws !== active {
+                    migrateStickyWindows(from: ws, to: active)
+                }
+            }
         }
 
         applyAllLayouts()

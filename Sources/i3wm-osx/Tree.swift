@@ -207,7 +207,7 @@ enum LayoutEngine {
             area.origin.y += ctx.barInset
             area.size.height -= ctx.barInset
         }
-        let leafCount = workspace.collectWindows().count
+        let leafCount = workspace.collectWindows().filter { !$0.isFloating }.count
         let outer = ctx.smartGaps && leafCount <= 1 ? 0 : ctx.outerGap
         area = area.insetBy(dx: outer, dy: outer)
         workspace.rect = area
