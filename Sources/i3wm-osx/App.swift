@@ -27,6 +27,7 @@ final class I3App {
         self.bar = BarController()
     }
 
+    private var statusEvents: StatusEventMonitor?
     private var trustWatcher: DispatchSourceTimer?
     private var lastTrust: Bool = false
 
@@ -71,7 +72,23 @@ final class I3App {
         Logger.info("bar windows: \(bar.windows.count)")
         ipc.bind(commandHandler: { [weak self] cmd in self?.run(commandText: cmd) ?? "[]" }, manager: manager, config: { [weak self] in self?.config ?? I3Config() })
         ipc.start()
+        ssid.onWiFiChange = { [weak self] in
+            self?.bar.triggerStatusRefresh(reason: StatusEventKind.wifi.rawValue)
+        }
         ssid.start()
+        let monitor = StatusEventMonitor { [weak self] kind in
+            guard let self else { return }
+            switch kind {
+            case .wifi:
+                self.ssid.refreshNow { [weak self] in
+                    self?.bar.triggerStatusRefresh(reason: StatusEventKind.wifi.rawValue)
+                }
+            case .battery, .volume:
+                self.bar.triggerStatusRefresh(reason: kind.rawValue)
+            }
+        }
+        monitor.start()
+        statusEvents = monitor
         // On restart, once-only `exec` directives already ran in the prior
         // instance; only `exec_always` (once=false) re-fires.
         if restoreStatePath == nil {

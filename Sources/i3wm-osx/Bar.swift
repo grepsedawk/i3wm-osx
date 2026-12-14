@@ -1,5 +1,6 @@
 import AppKit
 import CoreFoundation
+import Darwin
 import Foundation
 
 private struct PangoFont {
@@ -145,6 +146,10 @@ final class BarController {
     func stopStatusFeed() {
         statusFeed?.stop()
         statusFeed = nil
+    }
+
+    func triggerStatusRefresh(reason: String) {
+        statusFeed?.triggerRefresh(reason: reason)
     }
 
     func handleScreensChanged() {
@@ -380,55 +385,189 @@ func parseStatusBlocks(_ jsonText: String) -> [StatusBlock]? {
 
 final class StatusFeed {
     let command: String
+    let debounceInterval: TimeInterval
+    let inFlightTimeout: TimeInterval
     let onUpdate: ([StatusBlock]) -> Void
+    private let stateQueue = DispatchQueue(label: "i3wm-osx.status-feed")
     private var process: Process?
     private var pipe: Pipe?
+    private var inputPipe: Pipe?
     private var buffer = Data()
+    private var debounceTimer: DispatchSourceTimer?
+    private var inFlightTimer: DispatchSourceTimer?
+    private var inFlight = false
+    private var queuedReason: String?
+    private var deferredReason: String?
+    private var stopped = false
 
-    init(command: String, onUpdate: @escaping ([StatusBlock]) -> Void) {
+    init(
+        command: String,
+        debounceInterval: TimeInterval = 0.1,
+        inFlightTimeout: TimeInterval = 2.0,
+        onUpdate: @escaping ([StatusBlock]) -> Void
+    ) {
         self.command = command
+        self.debounceInterval = debounceInterval
+        self.inFlightTimeout = inFlightTimeout
         self.onUpdate = onUpdate
     }
 
+    deinit {
+        stop()
+    }
+
     func start() {
+        stop()
         let p = Process()
         p.launchPath = "/bin/sh"
         p.arguments = ["-c", command]
+        let inPipe = Pipe()
+        let writeFD = inPipe.fileHandleForWriting.fileDescriptor
+        let fdFlags = fcntl(writeFD, F_GETFD)
+        if fdFlags >= 0 {
+            _ = fcntl(writeFD, F_SETFD, fdFlags | FD_CLOEXEC)
+        }
+        let flFlags = fcntl(writeFD, F_GETFL)
+        if flFlags >= 0 {
+            _ = fcntl(writeFD, F_SETFL, flFlags | O_NONBLOCK)
+        }
+        _ = fcntl(writeFD, F_SETNOSIGPIPE, 1)
+        p.standardInput = inPipe
+
         let out = Pipe()
         p.standardOutput = out
         p.standardError = Pipe()
         out.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            if data.isEmpty { return }
-            self?.consume(data)
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            self?.stateQueue.async {
+                self?.consumeOnStateQueue(data)
+            }
         }
-        do {
-            try p.run()
-        } catch {
-            Logger.warn("status_command failed: \(error)")
+
+        stateQueue.sync {
+            stopped = false
+            inFlight = false
+            queuedReason = nil
+            deferredReason = nil
+            buffer.removeAll()
+            inputPipe = inPipe
+            pipe = out
+            do {
+                try p.run()
+                process = p
+            } catch {
+                Logger.warn("status_command failed: \(error)")
+                out.fileHandleForReading.readabilityHandler = nil
+                _ = try? inPipe.fileHandleForWriting.close()
+                inputPipe = nil
+                pipe = nil
+                process = nil
+            }
         }
-        self.process = p
-        self.pipe = out
     }
 
     func stop() {
-        if let process {
-            process.terminate()
-            for _ in 0..<50 where process.isRunning {
+        var runningProcess: Process?
+        var outPipe: Pipe?
+        stateQueue.sync {
+            stopped = true
+            debounceTimer?.cancel()
+            debounceTimer = nil
+            inFlightTimer?.cancel()
+            inFlightTimer = nil
+            queuedReason = nil
+            deferredReason = nil
+            inFlight = false
+            buffer.removeAll()
+            _ = try? inputPipe?.fileHandleForWriting.close()
+            inputPipe = nil
+            runningProcess = process
+            process = nil
+            outPipe = pipe
+            pipe = nil
+        }
+        outPipe?.fileHandleForReading.readabilityHandler = nil
+        if let runningProcess {
+            runningProcess.terminate()
+            for _ in 0..<50 where runningProcess.isRunning {
                 usleep(10_000)
             }
-            if process.isRunning {
-                kill(process.processIdentifier, SIGKILL)
-                process.waitUntilExit()
+            if runningProcess.isRunning {
+                kill(runningProcess.processIdentifier, SIGKILL)
+                runningProcess.waitUntilExit()
             }
         }
-        process = nil
-        pipe?.fileHandleForReading.readabilityHandler = nil
-        pipe = nil
     }
 
-    private func consume(_ data: Data) {
+    func triggerRefresh(reason: String) {
+        stateQueue.async { [weak self] in
+            guard let self, !self.stopped, self.process != nil else { return }
+            self.queuedReason = reason
+            guard self.debounceTimer == nil else { return }
+            let timer = DispatchSource.makeTimerSource(queue: self.stateQueue)
+            timer.schedule(deadline: .now() + self.dispatchInterval(self.debounceInterval))
+            timer.setEventHandler { [weak self, weak timer] in
+                guard let self, let timer, self.debounceTimer === timer else { return }
+                self.debounceTimer?.cancel()
+                self.debounceTimer = nil
+                guard !self.stopped, let nextReason = self.queuedReason else { return }
+                self.queuedReason = nil
+                if self.inFlight {
+                    self.deferredReason = nextReason
+                } else {
+                    self.dispatchWakeup(reason: nextReason)
+                }
+            }
+            self.debounceTimer = timer
+            timer.resume()
+        }
+    }
+
+    private func dispatchWakeup(reason: String) {
+        guard !stopped, let process, process.isRunning, let inputPipe else { return }
+        inFlight = true
+        inFlightTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: stateQueue)
+        timer.schedule(deadline: .now() + dispatchInterval(inFlightTimeout))
+        timer.setEventHandler { [weak self, weak timer] in
+            guard let self, let timer, self.inFlightTimer === timer else { return }
+            self.markEmissionComplete()
+        }
+        inFlightTimer = timer
+        timer.resume()
+
+        let fd = inputPipe.fileHandleForWriting.fileDescriptor
+        if fd >= 0 {
+            let line = Array("\(reason)\n".utf8)
+            _ = line.withUnsafeBytes { buf in
+                guard let base = buf.baseAddress else { return -1 }
+                return Darwin.write(fd, base, buf.count)
+            }
+        }
+        Self.signalI3StatusDescendants(rootPID: process.processIdentifier)
+    }
+
+    private func markEmissionComplete() {
+        inFlightTimer?.cancel()
+        inFlightTimer = nil
+        inFlight = false
+        guard !stopped, let nextReason = deferredReason else { return }
+        deferredReason = nil
+        dispatchWakeup(reason: nextReason)
+    }
+
+    private func dispatchInterval(_ seconds: TimeInterval) -> DispatchTimeInterval {
+        .nanoseconds(Int((max(0, seconds) * 1_000_000_000).rounded()))
+    }
+
+    private func consumeOnStateQueue(_ data: Data) {
+        guard !stopped else { return }
         buffer.append(data)
+        var emitted = false
         while let nl = buffer.firstIndex(of: 0x0A) {
             let lineData = buffer.prefix(upTo: nl)
             buffer.removeSubrange(0...nl)
@@ -439,12 +578,59 @@ final class StatusFeed {
             var jsonText = trimmed
             if jsonText.hasPrefix(",") { jsonText.removeFirst() }
             if !jsonText.hasPrefix("[") {
+                emitted = true
                 DispatchQueue.main.async { [weak self] in self?.onUpdate([StatusBlock(text: trimmed, color: nil)]) }
                 continue
             }
             guard let blocks = parseStatusBlocks(jsonText) else { continue }
+            emitted = true
             DispatchQueue.main.async { [weak self] in self?.onUpdate(blocks) }
         }
+        if emitted {
+            markEmissionComplete()
+        }
+    }
+
+    static func signalI3StatusDescendants(rootPID: pid_t) {
+        guard rootPID > 0 else { return }
+        var queue: [pid_t] = [rootPID]
+        var visited: Set<pid_t> = [rootPID]
+        var index = 0
+        while index < queue.count {
+            let pid = queue[index]
+            index += 1
+            if processName(for: pid) == "i3status" {
+                kill(pid, SIGUSR1)
+            }
+            for child in childPIDs(of: pid) where child > 0 && visited.insert(child).inserted {
+                queue.append(child)
+            }
+        }
+    }
+
+    private static func processName(for pid: pid_t) -> String? {
+        var buf = [CChar](repeating: 0, count: 256)
+        let len = proc_name(pid, &buf, UInt32(buf.count))
+        guard len > 0 else { return nil }
+        return String(cString: buf)
+    }
+
+    private static func childPIDs(of pid: pid_t) -> [pid_t] {
+        var capacity = 64
+        while capacity <= 4096 {
+            var pids = [pid_t](repeating: 0, count: capacity)
+            let count = pids.withUnsafeMutableBytes { raw -> Int32 in
+                guard let base = raw.baseAddress else { return -1 }
+                return proc_listchildpids(pid, base, Int32(raw.count))
+            }
+            guard count > 0 else { return [] }
+            let n = Int(count)
+            if n < capacity || capacity == 4096 {
+                return Array(pids.prefix(min(n, capacity)))
+            }
+            capacity *= 2
+        }
+        return []
     }
 }
 

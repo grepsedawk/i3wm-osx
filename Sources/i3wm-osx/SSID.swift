@@ -6,10 +6,12 @@ import Foundation
 /// to read. macOS Sequoia (15+) redacts SSIDs from every non-privileged
 /// command-line tool; the only way to read the real SSID is via CoreWLAN
 /// from a process that has been granted Location Services.
-final class SSIDProvider: NSObject, CLLocationManagerDelegate {
+final class SSIDProvider: NSObject, CLLocationManagerDelegate, CWEventDelegate {
     private let locationManager = CLLocationManager()
+    private let queue = DispatchQueue(label: "i3wm-osx.ssid", qos: .utility)
     private var timer: DispatchSourceTimer?
     private let outputPath: String
+    var onWiFiChange: (() -> Void)?
 
     override init() {
         let uid = getuid()
@@ -18,16 +20,45 @@ final class SSIDProvider: NSObject, CLLocationManagerDelegate {
         locationManager.delegate = self
     }
 
+    deinit {
+        stop()
+    }
+
     func start() {
+        stop()
         locationManager.requestWhenInUseAuthorization()
-        let t = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+
+        let client = CWWiFiClient.shared()
+        client.delegate = self
+        for event: CWEventType in [.ssidDidChange, .linkDidChange, .powerDidChange] {
+            _ = try? client.startMonitoringEvent(with: event)
+        }
+
+        let t = DispatchSource.makeTimerSource(queue: queue)
         t.schedule(deadline: .now() + 1, repeating: 15)
-        t.setEventHandler { [weak self] in self?.refresh() }
+        t.setEventHandler { [weak self] in self?.refreshSync() }
         t.resume()
         timer = t
     }
 
-    private func refresh() {
+    func stop() {
+        timer?.cancel()
+        timer = nil
+        let client = CWWiFiClient.shared()
+        _ = try? client.stopMonitoringAllEvents()
+        if client.delegate === self {
+            client.delegate = nil
+        }
+    }
+
+    func refreshNow(completion: (() -> Void)? = nil) {
+        queue.async { [weak self] in
+            self?.refreshSync()
+            completion?()
+        }
+    }
+
+    private func refreshSync() {
         let iface = CWWiFiClient.shared().interface()
         let ssid = iface?.ssid() ?? ""
         let bssid = iface?.bssid() ?? ""
@@ -48,6 +79,18 @@ final class SSIDProvider: NSObject, CLLocationManagerDelegate {
     }
 
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
-        refresh()
+        refreshNow()
+    }
+
+    func ssidDidChangeForWiFiInterface(withName interfaceName: String) {
+        refreshNow { [weak self] in self?.onWiFiChange?() }
+    }
+
+    func linkDidChangeForWiFiInterface(withName interfaceName: String) {
+        refreshNow { [weak self] in self?.onWiFiChange?() }
+    }
+
+    func powerStateDidChangeForWiFiInterface(withName interfaceName: String) {
+        refreshNow { [weak self] in self?.onWiFiChange?() }
     }
 }
