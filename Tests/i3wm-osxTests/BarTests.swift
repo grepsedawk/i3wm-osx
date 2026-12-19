@@ -263,6 +263,111 @@ final class BarTests: XCTestCase {
         XCTAssertEqual(twoBlocks[0].boundaryWidth(separatorGlyphWidth: 7), 0)
     }
 
+    func testIconFieldParsingAndWhitespaceTrimming() throws {
+        let blocks = try XCTUnwrap(parseStatusBlocks("""
+        [
+          {"full_text":"","icon":" ~/.config/i3wm-osx/icons/claude.png ","separator":false,"separator_block_width":6},
+          {"full_text":"42%","icon":"   "},
+          {"full_text":"ok"}
+        ]
+        """))
+
+        XCTAssertEqual(blocks[0].icon, "~/.config/i3wm-osx/icons/claude.png")
+        XCTAssertNil(blocks[1].icon)
+        XCTAssertNil(blocks[2].icon)
+    }
+
+    func testRenderStatusBlocksHandlesIconOnlyIconWithTextAndMissingIcon() throws {
+        let squareIcon = NSImage(size: NSSize(width: 64, height: 64))
+        let wideIcon = NSImage(size: NSSize(width: 64, height: 32))
+        let blocks = try XCTUnwrap(parseStatusBlocks("""
+        [
+          {"full_text":"","icon":"claude.png","separator":false,"separator_block_width":6},
+          {"full_text":"42%","icon":"wide.png"},
+          {"full_text":"","icon":"missing.png"},
+          {"full_text":"fallback","icon":"missing.png"}
+        ]
+        """))
+
+        let rendered = renderStatusBlocks(
+            blocks,
+            font: font,
+            defaultColor: statusColor,
+            barHeight: 28,
+            iconLoader: { path in
+                switch path {
+                case "claude.png": return squareIcon
+                case "wide.png": return wideIcon
+                default: return nil
+                }
+            }
+        )
+
+        XCTAssertEqual(rendered.count, 3)
+
+        let expectedHeight = statusIconDrawSize(imageSize: squareIcon.size, font: font, barHeight: 28).height
+        XCTAssertEqual(rendered[0].iconSize, NSSize(width: expectedHeight, height: expectedHeight))
+        XCTAssertNil(rendered[0].attributedText)
+        XCTAssertEqual(rendered[0].totalWidth, expectedHeight, accuracy: 0.0001)
+
+        XCTAssertEqual(rendered[1].iconSize, NSSize(width: expectedHeight * 2, height: expectedHeight))
+        XCTAssertEqual(rendered[1].attributedText?.string, "42%")
+        XCTAssertEqual(
+            rendered[1].totalWidth,
+            expectedHeight * 2 + StatusBlock.iconTextSpacing + rendered[1].textSize.width,
+            accuracy: 0.0001
+        )
+
+        XCTAssertNil(rendered[2].image)
+        XCTAssertEqual(rendered[2].attributedText?.string, "fallback")
+        XCTAssertEqual(rendered[2].totalWidth, rendered[2].textSize.width, accuracy: 0.0001)
+    }
+
+    func testStatusIconCacheLoadsPngAsFullColorAndHandlesMissingPath() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let iconURL = dir.appendingPathComponent("sampleTemplate.png")
+        let rep = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: 16,
+            pixelsHigh: 16,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ))
+        let pngData = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+        try pngData.write(to: iconURL)
+
+        let cache = StatusIconCache()
+        let image = try XCTUnwrap(cache.image(for: iconURL.path))
+        XCTAssertFalse(image.isTemplate)
+        XCTAssertEqual(image.size, NSSize(width: 16, height: 16))
+        XCTAssertNil(cache.image(for: dir.appendingPathComponent("does-not-exist.png").path))
+    }
+
+    func testStatusIconOriginYCentersIconOnFontCapHeight() {
+        let barHeight: CGFloat = 28
+        let iconHeight = statusIconDrawSize(imageSize: NSSize(width: 64, height: 64), font: font, barHeight: barHeight).height
+        let textHeight = ("0" as NSString).size(withAttributes: [.font: font]).height
+
+        let iconY = statusIconOriginY(
+            iconHeight: iconHeight,
+            textHeight: textHeight,
+            font: font,
+            barHeight: barHeight
+        )
+        let textY = (barHeight - textHeight) / 2 - 1
+        let expectedCapCenterY = textY + textHeight - font.ascender + font.capHeight / 2
+
+        XCTAssertEqual(iconY + iconHeight / 2, expectedCapCenterY, accuracy: 0.25)
+    }
+
     func testStackIndicatorReturnsNilOutsideStackAndOnNonStackedSibling() {
         let ws = Workspace(name: "1", number: 1)
         ws.tree.layout = .splitH
