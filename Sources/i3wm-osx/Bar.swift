@@ -191,10 +191,12 @@ struct StatusTextRun {
 
 struct StatusBlock {
     static let legacySeparatorPadding: CGFloat = 16
+    static let iconTextSpacing: CGFloat = 4
 
     var text: String
     var color: NSColor?
     var markup: String?
+    var icon: String?
     var separator: Bool
     var separatorBlockWidth: CGFloat?
     private(set) var textRuns: [StatusTextRun]
@@ -203,12 +205,15 @@ struct StatusBlock {
         text: String,
         color: NSColor?,
         markup: String? = nil,
+        icon: String? = nil,
         separator: Bool = true,
         separatorBlockWidth: CGFloat? = nil
     ) {
         self.text = text
         self.color = color
         self.markup = markup
+        let trimmedIcon = icon?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.icon = (trimmedIcon?.isEmpty == false) ? trimmedIcon : nil
         self.separator = separator
         self.separatorBlockWidth = separatorBlockWidth
         self.textRuns = markup == "pango"
@@ -356,6 +361,105 @@ func statusLayout(
     }
 }
 
+final class StatusIconCache {
+    static let shared = StatusIconCache()
+
+    private struct Entry {
+        let modifiedAt: Date?
+        let image: NSImage?
+    }
+
+    private var entries: [String: Entry] = [:]
+
+    func image(for rawPath: String) -> NSImage? {
+        let path = (rawPath as NSString).expandingTildeInPath
+        guard !path.isEmpty else { return nil }
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path) else {
+            entries.removeValue(forKey: path)
+            return nil
+        }
+        let modifiedAt = attrs[.modificationDate] as? Date
+        if let cached = entries[path], cached.modifiedAt == modifiedAt {
+            return cached.image
+        }
+        let loaded: NSImage?
+        if let image = NSImage(contentsOfFile: path),
+           image.size.width > 0,
+           image.size.height > 0 {
+            image.isTemplate = false
+            loaded = image
+        } else {
+            loaded = nil
+        }
+        entries[path] = Entry(modifiedAt: modifiedAt, image: loaded)
+        return loaded
+    }
+}
+
+func statusIconDrawSize(imageSize: NSSize, font: NSFont, barHeight: CGFloat) -> NSSize {
+    guard imageSize.width > 0, imageSize.height > 0 else { return .zero }
+    let targetHeight = min(max(ceil(font.pointSize * 1.15), 12), max(barHeight - 8, 12))
+    let aspect = imageSize.width / imageSize.height
+    return NSSize(width: targetHeight * aspect, height: targetHeight)
+}
+
+func statusIconOriginY(
+    iconHeight: CGFloat,
+    textHeight: CGFloat,
+    font: NSFont,
+    barHeight: CGFloat
+) -> CGFloat {
+    let textY = (barHeight - textHeight) / 2 - 1
+    let baselineY = textY + textHeight - font.ascender
+    let capCenterY = baselineY + font.capHeight / 2
+    return round((capCenterY - iconHeight / 2) * 2) / 2
+}
+
+struct RenderedStatusBlock {
+    var block: StatusBlock
+    var image: NSImage?
+    var iconSize: NSSize
+    var attributedText: NSAttributedString?
+    var textSize: NSSize
+
+    var totalWidth: CGFloat {
+        switch (image != nil, attributedText != nil) {
+        case (true, true):
+            return iconSize.width + StatusBlock.iconTextSpacing + textSize.width
+        case (true, false):
+            return iconSize.width
+        case (false, true):
+            return textSize.width
+        case (false, false):
+            return 0
+        }
+    }
+}
+
+func renderStatusBlocks(
+    _ blocks: [StatusBlock],
+    font: NSFont,
+    defaultColor: NSColor,
+    barHeight: CGFloat,
+    iconLoader: (String) -> NSImage? = { StatusIconCache.shared.image(for: $0) }
+) -> [RenderedStatusBlock] {
+    blocks.compactMap { block in
+        let image = block.icon.flatMap(iconLoader)
+        let iconSize = image.map { statusIconDrawSize(imageSize: $0.size, font: font, barHeight: barHeight) } ?? .zero
+        let hasText = !block.text.isEmpty
+        guard image != nil || hasText else { return nil }
+        let attributed = hasText ? block.attributedText(font: font, defaultColor: defaultColor) : nil
+        let textSize = attributed?.size() ?? .zero
+        return RenderedStatusBlock(
+            block: block,
+            image: image,
+            iconSize: iconSize,
+            attributedText: attributed,
+            textSize: textSize
+        )
+    }
+}
+
 func parseStatusBlocks(_ jsonText: String) -> [StatusBlock]? {
     guard let data = jsonText.data(using: .utf8),
           let items = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
@@ -365,6 +469,7 @@ func parseStatusBlocks(_ jsonText: String) -> [StatusBlock]? {
         let text = item["full_text"] as? String ?? ""
         let color = (item["color"] as? String).flatMap(parseHexColor)
         let markup = item["markup"] as? String
+        let icon = item["icon"] as? String
         let separator = item["separator"] as? Bool ?? true
         let separatorBlockWidth: CGFloat?
         if let number = item["separator_block_width"] as? NSNumber,
@@ -377,6 +482,7 @@ func parseStatusBlocks(_ jsonText: String) -> [StatusBlock]? {
             text: text,
             color: color,
             markup: markup,
+            icon: icon,
             separator: separator,
             separatorBlockWidth: separatorBlockWidth
         )
@@ -894,15 +1000,18 @@ final class BarView: NSView {
 
         let statusColor = hex(cfg.bar.colors.statusline, fallback: NSColor(srgbRed: 0xF8/255.0, green: 0xF8/255.0, blue: 0xF2/255.0, alpha: 1.0))
         let separatorColor = hex(cfg.bar.colors.separator, fallback: NSColor(srgbRed: 0xA0/255.0, green: 0xA4/255.0, blue: 0xB8/255.0, alpha: 1.0))
-        let blocks = ctrl.statusBlocks.filter { !$0.text.isEmpty }
-        let texts = blocks.map { $0.attributedText(font: font, defaultColor: statusColor) }
-        let sizes = texts.map { $0.size() }
+        let rendered = renderStatusBlocks(
+            ctrl.statusBlocks,
+            font: font,
+            defaultColor: statusColor,
+            barHeight: h
+        )
         let sep = "|" as NSString
         let sepAttrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: separatorColor]
         let separatorSize = sep.size(withAttributes: sepAttrs)
         let layout = statusLayout(
-            blocks: blocks,
-            textWidths: sizes.map(\.width),
+            blocks: rendered.map(\.block),
+            textWidths: rendered.map(\.totalWidth),
             separatorGlyphWidth: separatorSize.width,
             rightEdge: bounds.width - 8
         )
@@ -941,10 +1050,32 @@ final class BarView: NSView {
             }
         }
 
+        let referenceTextHeight = ("0" as NSString).size(withAttributes: [.font: font]).height
         for item in layout {
-            let text = texts[item.blockIndex]
-            let size = sizes[item.blockIndex]
-            text.draw(at: NSPoint(x: item.textX, y: (h - size.height) / 2 - 1))
+            let entry = rendered[item.blockIndex]
+            var drawX = item.textX
+            if let image = entry.image {
+                let textHeight = entry.attributedText != nil ? entry.textSize.height : referenceTextHeight
+                let iconRect = NSRect(
+                    x: drawX,
+                    y: statusIconOriginY(
+                        iconHeight: entry.iconSize.height,
+                        textHeight: textHeight,
+                        font: font,
+                        barHeight: h
+                    ),
+                    width: entry.iconSize.width,
+                    height: entry.iconSize.height
+                )
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current?.imageInterpolation = .high
+                image.draw(in: iconRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+                NSGraphicsContext.restoreGraphicsState()
+                drawX += entry.iconSize.width + StatusBlock.iconTextSpacing
+            }
+            if let text = entry.attributedText {
+                text.draw(at: NSPoint(x: drawX, y: (h - entry.textSize.height) / 2 - 1))
+            }
             if let separatorX = item.separatorX {
                 sep.draw(
                     at: NSPoint(x: separatorX, y: (h - separatorSize.height) / 2 - 1),

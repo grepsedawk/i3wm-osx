@@ -45,6 +45,7 @@ What works:
 - Global hotkeys via `CGEventTap` (Mod4 → Command, Mod1 → Option)
 - i3 IPC over UNIX socket with `i3-msg` companion CLI (`RUN_COMMAND`, `GET_WORKSPACES`, `GET_OUTPUTS`, `GET_TREE`, `GET_VERSION`)
 - Status bar across the top of every monitor with workspace pills + status command output (Dracula theme)
+  - Status blocks accept an extra `"icon": "/path/to/icon.png"` field (`~` expands); the PNG is drawn in full color before `full_text`, and an icon-only block may leave `full_text` empty
 - Floating windows toggle, smart gaps, inner/outer gaps
 
 What doesn't work yet:
