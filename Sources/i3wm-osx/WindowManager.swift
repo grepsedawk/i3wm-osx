@@ -83,6 +83,9 @@ final class WindowManager {
     }
 
     func bootstrap(deferLayout: Bool = false) {
+        if systemFocusProvider == nil {
+            systemFocusProvider = { [weak self] in self?.currentSystemFocus() }
+        }
         rebuildOutputs()
         if Container.nextID < 100 { Container.nextID = 100 }
         let names = (1...10).map(String.init)
@@ -697,7 +700,7 @@ final class WindowManager {
         let now = Date().timeIntervalSince1970
         let decision = FocusTransitionPolicy.decideExternalFocus(
             event: SystemFocusSnapshot(pid: win.pid, windowID: win.id),
-            system: systemFocusProvider == nil ? currentSystemFocus() : systemFocusProvider?(),
+            system: systemFocusProvider?(),
             targetWorkspaceName: target.name,
             targetOutputID: targetOutput.id,
             activeWorkspaceByOutputID: Dictionary(
@@ -1165,7 +1168,7 @@ final class WindowManager {
 
     /// Returns true when the resolved focus needs a layout that has not been applied yet.
     private func resolveSystemFocus() -> Bool {
-        guard let system = systemFocusProvider == nil ? currentSystemFocus() : systemFocusProvider?() else { return false }
+        guard let system = systemFocusProvider?() else { return false }
         let id = system.windowID
         if let c = containerByWindowID[id], c.window?.pid == system.pid {
             // Apps lag updating `kAXFocusedWindowAttribute` after our hide —
